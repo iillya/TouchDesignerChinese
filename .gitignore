@@ -1,0 +1,16 @@
+# Build products and runtime caches stay outside the source repository.
+*.obj
+*.lib
+*.exp
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.idb
+*.pch
+*.tmp
+*.dmp
+__pycache__/
+*.pyc
+dist/
+build/

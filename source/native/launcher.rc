@@ -1,0 +1,27 @@
+#pragma code_page(65001)
+1 ICON "../../icon/touchdesigner.ico"
+
+#include <winver.h>
+#include "../version.h"
+1 VERSIONINFO
+FILEVERSION TDCH_FILE_VERSION
+PRODUCTVERSION TDCH_FILE_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "FileDescription", "TouchDesigner 中文版\0"
+      VALUE "ProductName", "TouchDesigner 中文显示补丁\0"
+      VALUE "FileVersion", TDCH_VERSION "\0"
+      VALUE "ProductVersion", TDCH_VERSION "\0"
+      VALUE "OriginalFilename", "TDChineseLauncher.exe\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END
