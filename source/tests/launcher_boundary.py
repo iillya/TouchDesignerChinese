@@ -77,7 +77,8 @@ def _wait_for_attachment():
         state['language'] = native.TDCH_Language()
         if native.TDCH_ControlsReady() and (out / 'launcher.json').is_file():
             result['launchReport'] = json.loads((out / 'launcher.json').read_text('utf-8'))
-            result['uiThreadMatches'] = native.TDCH_UiThread() == kernel.GetCurrentThreadId()
+            result['uiThreadMatches'] = native.TDCH_UiThread() == user.GetWindowThreadProcessId(native.TDCH_CommandWindow(), None)
+            result['sdkThreadMatches'] = native.TDCH_SdkThread() == kernel.GetCurrentThreadId()
             result['startsChinese'] = native.TDCH_Language() == 1
             _, result['initialCaptions'] = control_captions()
             command = user.RegisterWindowMessageW('TouchDesignerChinese.DisplayLanguage.v1')
@@ -110,7 +111,7 @@ def finish():
     _, result['restoredCaptions'] = control_captions()
     (out / 'launcher-boundary.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), 'utf-8')
     good = result['launchReport']['state'] == 1 and result['launchReport']['pid'] == os.getpid() and all(
-        result[k] for k in ('uiThreadMatches', 'startsChinese', 'switchesEnglish', 'switchesChinese',
+        result[k] for k in ('uiThreadMatches', 'sdkThreadMatches', 'startsChinese', 'switchesEnglish', 'switchesChinese',
                            'uiControlReady', 'temporaryCopyVerified', 'languageButtonFitsClient'))
     kernel.TerminateProcess(ctypes.c_void_p(-1), 0 if good else 3)
 

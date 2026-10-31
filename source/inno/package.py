@@ -1,10 +1,13 @@
 """Build an allowlisted installer without staging/build files in the project."""
 import argparse
+import ctypes as C
+from ctypes import wintypes as W
 import hashlib
 import json
 import os
 import re
 import shutil
+import struct
 import uuid
 from pathlib import Path
 import subprocess
@@ -16,6 +19,30 @@ sys.path.insert(0, str(ROOT / 'source/tools'))
 from audit_dictionary import dictionary_bytes, MAX_DICTIONARY_BYTES
 VERSION = re.search(r'^#define TDCH_VERSION "(\d+\.\d+\.\d+)"$',
                     (ROOT / 'source/version.h').read_text('utf-8'), re.MULTILINE).group(1)
+
+
+def binary_version(path):
+    """Read fixed PE version data without loading or executing the binary."""
+    api = C.WinDLL('version', use_last_error=True)
+    api.GetFileVersionInfoSizeW.argtypes = [W.LPCWSTR, C.POINTER(W.DWORD)]
+    api.GetFileVersionInfoSizeW.restype = W.DWORD
+    api.GetFileVersionInfoW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, C.c_void_p]
+    api.GetFileVersionInfoW.restype = W.BOOL
+    api.VerQueryValueW.argtypes = [C.c_void_p, W.LPCWSTR, C.POINTER(C.c_void_p), C.POINTER(W.UINT)]
+    api.VerQueryValueW.restype = W.BOOL
+    size = api.GetFileVersionInfoSizeW(str(path), None)
+    if not 0 < size <= 1024 * 1024:
+        raise ValueError('Missing or oversized binary version resource: ' + str(path))
+    data = C.create_string_buffer(size)
+    pointer, length = C.c_void_p(), W.UINT()
+    if (not api.GetFileVersionInfoW(str(path), 0, size, data) or
+            not api.VerQueryValueW(data, '\\', C.byref(pointer), C.byref(length)) or
+            not pointer.value or length.value < 52):
+        raise ValueError('Invalid binary version resource: ' + str(path))
+    fixed = struct.unpack('<13I', C.string_at(pointer, 52))
+    if fixed[0] != 0xfeef04bd or fixed[2:4] != fixed[4:6]:
+        raise ValueError('Inconsistent file/product version: ' + str(path))
+    return (fixed[2] >> 16, fixed[2] & 65535, fixed[3] >> 16, fixed[3] & 65535)
 
 
 def publish_manifest(build, filename, manifest):
@@ -31,7 +58,9 @@ def publish_manifest(build, filename, manifest):
         temporary.unlink(missing_ok=True)
 
 
-def publish_release(stage_installer, destination, manifest_path, manifest):
+def publish_release(stage_installer, destination, manifest_path, manifest, path_field='installer'):
+    if path_field not in ('installer', 'archive'):
+        raise ValueError('Unsupported artifact path field')
     """Publish a release pair, restoring both previous files on any failure."""
     previous_installer = destination.is_file()
     previous_manifest = manifest_path.is_file()
@@ -48,7 +77,7 @@ def publish_release(stage_installer, destination, manifest_path, manifest):
             shutil.copyfileobj(source, output)
         release_manifest = {
             **manifest,
-            "installer": str(destination),
+            path_field: str(destination),
             "sha256": hashlib.sha256(publish.read_bytes()).hexdigest(),
         }
         if previous_installer:
@@ -139,6 +168,18 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             entries.append({'name': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
+        expected_version = tuple(map(int, VERSION.split('.'))) + (0,)
+        binary_versions = {}
+        staged_support = stage / 'support.dll'
+        support_bytes = support.read_bytes()
+        staged_support.write_bytes(support_bytes)
+        for name, path in [('TDChinese.dll', stage / 'TDChinese.dll'),
+                           ('TDChineseLauncher.exe', stage / 'TDChineseLauncher.exe'),
+                           ('installer-support.dll', staged_support)]:
+            actual = binary_version(path)
+            if actual != expected_version:
+                raise ValueError(f'Stale binary {name}: {actual}; expected {expected_version}. Rebuild first.')
+            binary_versions[name] = '.'.join(map(str, actual))
         (stage / 'manifest.json').write_text(json.dumps({'version': VERSION, 'isolatedTest': args.test_mode,
                                                        'files': entries}, indent=2), 'utf-8')
         # Generate explicit file and ownership tables from the same staged snapshot.
@@ -156,9 +197,6 @@ def main():
         ownership = stage / 'payload-code.iss'
         include.write_text('\n'.join(files), 'utf-8-sig')
         ownership.write_text('\n'.join(code), 'utf-8-sig')
-        staged_support = stage / 'support.dll'
-        support_bytes = support.read_bytes()
-        staged_support.write_bytes(support_bytes)
         compiled = stage / 'compiled'
         compiled.mkdir()
         command = [str(args.iscc), '/Qp', '/DPayloadInclude=' + str(include),
@@ -171,6 +209,7 @@ def main():
         subprocess.run(command, check=True)
         publish_release(compiled / installer.name, installer, output / 'package-build.json', {
             'version': VERSION, 'files': entries, 'isolatedTest': args.test_mode,
+            'binaryVersions': binary_versions,
             'supportSHA256': hashlib.sha256(support_bytes).hexdigest(),
         })
     print(installer)

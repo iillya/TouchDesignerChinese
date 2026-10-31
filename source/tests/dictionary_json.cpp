@@ -59,6 +59,8 @@ int main(int argc, char** argv) try {
         return document + ",\"note\":" + value + "}";
     };
     check(TDCHDictionary::Parse(withMetadata(metadata), result));
+    check(TDCHDictionary::Parse(withMetadata(std::string(5000, '9')), result));
+    reject(envelope("{\"File\":" + std::string(5000, '9') + "}"));
     reject(withMetadata("[" + metadata + "]"));
     reject(withMetadata("\"\\ud800\""));
     reject(withMetadata("{\"\\ud800\":\"value\"}"));

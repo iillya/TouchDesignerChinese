@@ -128,6 +128,9 @@ public:
         constexpr int threshold = 90, margin = 5, floor = threshold - margin;
         const auto guard = signature(key);
         const auto queryGrams = grams(key);
+        // Each posting contains an id once. Count shared grams directly rather
+        // than allocating and sorting up to 200,000 repeated candidate ids.
+        std::vector<unsigned> hits(entries_.size());
         std::vector<int> ids;
         size_t visited = 0;
         const int n = static_cast<int>(key.size());
@@ -138,19 +141,17 @@ public:
             if (visited > 200000) return {};
             for (int id : item->second) {
                 const int m = static_cast<int>(entries_[static_cast<size_t>(id)].text.size());
-                if (std::abs(n - m) <= (100 - floor) * std::max(n, m) / 100) ids.push_back(id);
+                if (std::abs(n - m) <= (100 - floor) * std::max(n, m) / 100 &&
+                    hits[static_cast<size_t>(id)]++ == 0) ids.push_back(id);
             }
         }
         std::sort(ids.begin(), ids.end());
         std::vector<int> candidates;
-        for (size_t i = 0; i < ids.size();) {
-            size_t end = i + 1;
-            while (end < ids.size() && ids[end] == ids[i]) ++end;
-            const int maximum = std::max(n, static_cast<int>(entries_[static_cast<size_t>(ids[i])].text.size()));
+        for (int id : ids) {
+            const int maximum = std::max(n, static_cast<int>(entries_[static_cast<size_t>(id)].text.size()));
             const int limit = (100 - floor) * maximum / 100;
             const int required = std::max(1, static_cast<int>(queryGrams.size()) - 3 * limit);
-            if (end - i >= static_cast<size_t>(required)) candidates.push_back(ids[i]);
-            i = end;
+            if (hits[static_cast<size_t>(id)] >= static_cast<unsigned>(required)) candidates.push_back(id);
         }
         if (candidates.size() > 8192) return {};
         double best = -1, second = -1;

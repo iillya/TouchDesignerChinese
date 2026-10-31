@@ -24,9 +24,13 @@
 #include "host_image.h"
 #include "instruction_graph.h"
 #include "interface_profile.h"
+#include "display_cache.h"
+#include "display_resources.h"
 
 // No work under the loader lock. Initialize and switch on the host UI thread.
 namespace {
+using TDCHResources::readResource;
+using TDCHResources::readSnapshot;
 using Byte = unsigned char;
 using GetText = void* (__fastcall*)(void*, void*);
 using Assign = void (__fastcall*)(void*, const char*, int64_t, int64_t);
@@ -216,7 +220,7 @@ void** labeledLookTable{};
 thread_local void* defaultMeasureLook = nullptr;
 thread_local void* defaultMeasureFont = nullptr;
 thread_local bool defaultMeasureChinese = false;
-std::map<void*, std::pair<bool, bool>> tabLanguages;
+std::map<void*, std::tuple<bool, bool, bool>> tabLanguages;
 struct ToggleBounds { bool active{}; float left{}, width{}; void* look{}; };
 thread_local ToggleBounds toggleBounds;
 void** nodeInfoTable{};
@@ -227,7 +231,7 @@ thread_local Byte* nodeIconSubject = nullptr;
 GetParameterList nativeParameterList{};
 CopyParameterText nativeParameterKey{}, nativeParameterLabel{};
 DrawView originalParameterLabelDraw{};
-thread_local bool factoryTextScope = false;
+thread_local bool factoryTextScope = false, protectedTabScope = false;
 thread_local std::string builtinLabelKey;
 void** choiceVectorTable{}, **choiceDialogTable{}, **selectorLookTable{};
 void** callbackMenuTable{}, **selectorValueTable{};
@@ -348,6 +352,7 @@ std::wstring failure = L"Not initialized";
 bool diagnostic = false;
 enum class InitializationState { idle, ready, rollbackFailed };
 std::atomic<InitializationState> initializationState{InitializationState::idle};
+bool initializationPending{};
 std::mutex initializationMutex;
 struct TableLocation { void** table; uint32_t offset; };
 std::map<std::string, std::vector<TableLocation>, std::less<>> tableIndex;
@@ -385,6 +390,11 @@ bool matches(const Byte* p, const std::vector<int>& sig) {
     for (size_t i = 0; i < sig.size(); ++i)
         if (sig[i] >= 0 && p[i] != sig[i]) return false;
     return true;
+}
+template<size_t N> bool codeBytes(const Byte* function, size_t offset, const Byte (&expected)[N]) {
+    if (offset > image.code.size || N > image.code.size - offset ||
+        !TDCode::contains(image.code.begin, image.code.size, function, offset + N)) return false;
+    return !std::memcmp(function + offset, expected, N);
 }
 Byte* uniqueSignature(const std::vector<int>& sig) {
     const auto cached = signatureCache.find(sig);
@@ -1290,7 +1300,7 @@ void* __fastcall translatedText(void* look, void* output) {
     if (diagnostic && tableScope) {
         tableTextCalls.fetch_add(1, std::memory_order_relaxed);
         if (source != text(output)) tableReplacements.fetch_add(1, std::memory_order_relaxed);
-        if (diagnostic && !source.empty()) {
+        if (!source.empty()) {
             std::lock_guard<std::mutex> guard(recordMutex);
             auto& group = tableTexts[topOutputDepth ? "output" : paletteTableScope ? "palette-component" :
                 paletteHeadingScope ? "palette-heading" : systemTableScope ? "system" : "user"];
@@ -1384,6 +1394,7 @@ std::string lookupDisplayUncached(std::string_view value) {
     return translated.empty() ? std::string{} : utf8(prefix + translated + ellipsis + stateSuffix + trailing);
 }
 std::string lookupDisplay(std::string_view value) {
+    if (protectedTabScope) return {};
     if (value.empty() || value.size() > 4096) return {};
     // Qualified aliases precede the global cache. Caching them only by text
     // would leak a factory caption into a same-word user tab or another owner.
@@ -1394,18 +1405,15 @@ std::string lookupDisplay(std::string_view value) {
     const auto exact = dictionary.find(value);
     if (exact != dictionary.end()) return exact->second;
     thread_local uint64_t generation = 0;
-    using DisplayCache = std::map<std::string, std::string, std::less<>>;
-    thread_local DisplayCache caches[2];
+    thread_local tdch::DisplayCache<> caches[2];
     const auto current = displayCatalogGeneration.load();
     if (generation != current) { for (auto& cache : caches) cache.clear(); generation = current; }
     // A shortcut suffix recursively resolves its label. Include factory scope
     // in the cache boundary so that result cannot leak into another owner.
     auto& cache = caches[factoryTextScope ? 1 : 0];
-    const auto known = cache.find(value);
-    if (known != cache.end()) return known->second;
+    if (const auto* known = cache.find(value)) return *known;
     auto result = lookupDisplayUncached(value);
-    if (cache.size() >= 2048) cache.clear();
-    cache.emplace(std::string(value), result);
+    cache.put(value, result);
     return result;
 }
 std::wstring windowCaption(HWND window) {
@@ -1428,7 +1436,7 @@ void paintCaption(HWND window, const Caption& caption) {
     if (current != caption.english && current != caption.chinese) return;
     const auto& display = enabled.load() ? caption.chinese : caption.english;
     if (current != display) SetWindowTextW(window, display.c_str());
-    recordHelpText("window-title-system", utf8(caption.english), utf8(display));
+    if (diagnostic) recordHelpText("window-title-system", utf8(caption.english), utf8(display));
 }
 void refreshCaptions() {
     std::vector<std::pair<HWND, Caption>> pending;
@@ -1475,7 +1483,7 @@ void __fastcall translatedWindowTitle(void* context, void* source) {
         recordHelpText(system ? "window-title-system" : "window-title-user", originalText, originalText);
         return;
     }
-    Caption caption{context, GetCurrentThreadId(), english, wide(item->second)};
+    Caption caption{context, GetWindowThreadProcessId(window, nullptr), english, wide(item->second)};
     if (!SetPropW(window, captionProperty, context)) return;
     {
         std::lock_guard<std::mutex> guard(captionMutex);
@@ -1684,7 +1692,7 @@ void __fastcall drawParameterText(void* look, void* renderer, float x, float y,
         assignUtf8(display, input.c_str(), static_cast<int64_t>(input.size()), -1);
     factoryTextScope = previousFactory;
     builtinLabelKey = std::move(previousKey);
-    const std::string painted(text(display));
+    const auto painted = diagnostic ? std::string(text(display)) : std::string{};
     originalParameterTextDraw(look, renderer, x, y, width, height, display);
     destroyString(display);
     if (!diagnostic || width <= 0 || height <= 0 || input.empty() || painted.empty()) return;
@@ -1755,26 +1763,49 @@ void* __fastcall shapeTabText(void* font, void* input, int64_t length) {
     recordHelpText("tab-measure", source, display);
     return originalShapeText(font, iterator, -1);
 }
-bool factoryTabs(void* owner) {
-    if (outputDepth || !enabled.load()) return false;
+struct TabSource { bool factory{}, protect{}; };
+TabSource qualifyTabs(void* owner) {
+    if (outputDepth || !enabled.load()) return {};
     auto vector = read<Byte*>(static_cast<Byte*>(owner) + 0x80);
     alignas(8) Byte binding[0xdc]{};
     if (!vector || !ReadProcessMemory(GetCurrentProcess(), vector, binding, sizeof(binding), nullptr) ||
-        read<void**>(binding) != choiceVectorTable) return false;
+        read<void**>(binding) != choiceVectorTable) return {};
     auto dialog = read<Byte*>(binding + 0xd0);
-    if (!dialog || read<void**>(dialog) != choiceDialogTable) return false;
-    return factoryParameterList(dialog, static_cast<Byte*>(nativeParameterList(dialog)));
+    if (!dialog || read<void**>(dialog) != choiceDialogTable) return {};
+    auto list = static_cast<Byte*>(nativeParameterList(dialog));
+    if (!list) return {};
+    const auto count = read<int32_t>(list + 0x2c);
+    auto entries = read<Byte*>(list + 0x20);
+    if (!entries || count <= 0 || count > 4096) return {false, true};
+    for (int index = 0; index < count; ++index) {
+        const auto flags = read<uint32_t>(entries + static_cast<size_t>(index) * 0x50 + 8);
+        if (flags & 0x100000) {
+            const bool factory = factoryParameterList(dialog, list);
+            // The bound dialog contains user-defined parameters. Its page
+            // names are user text unless the complete factory schema matches.
+            return {factory, !factory};
+        }
+    }
+    return {};
 }
 struct FactoryTextScope {
     bool previous;
     explicit FactoryTextScope(bool active) : previous(factoryTextScope) { factoryTextScope = active; }
     ~FactoryTextScope() { factoryTextScope = previous; }
 };
-void layoutTabsQualified(void* owner, bool factory) {
-    FactoryTextScope scope(factory);
+struct TabTextScope {
+    FactoryTextScope factory;
+    bool previous;
+    explicit TabTextScope(TabSource source) : factory(source.factory), previous(protectedTabScope) {
+        protectedTabScope = source.protect;
+    }
+    ~TabTextScope() { protectedTabScope = previous; }
+};
+void layoutTabsQualified(void* owner, TabSource qualification) {
+    TabTextScope scope(qualification);
     originalTabsLayout(owner);
     const bool chinese = !outputDepth && enabled.load();
-    tabLanguages[owner] = {chinese, factory};
+    tabLanguages[owner] = {chinese, qualification.factory, qualification.protect};
     if (!diagnostic) return;
     auto entries = read<Byte*>(static_cast<Byte*>(owner) + 0x110);
     const auto count = read<int64_t>(static_cast<Byte*>(owner) + 0x120);
@@ -1791,14 +1822,14 @@ void layoutTabsQualified(void* owner, bool factory) {
     }
 }
 void __fastcall layoutTabs(void* owner) {
-    layoutTabsQualified(owner, factoryTabs(owner));
+    layoutTabsQualified(owner, qualifyTabs(owner));
 }
 void __fastcall drawTabs(void* owner, void* renderer, float x, float y) {
     const bool chinese = !outputDepth && enabled.load();
-    const bool factory = factoryTabs(owner);
-    FactoryTextScope scope(factory);
+    const auto source = qualifyTabs(owner);
+    TabTextScope scope(source);
     const auto previous = tabLanguages.find(owner);
-    if (previous == tabLanguages.end() || previous->second != std::make_pair(chinese, factory)) layoutTabsQualified(owner, factory);
+    if (previous == tabLanguages.end() || previous->second != std::make_tuple(chinese, source.factory, source.protect)) layoutTabsQualified(owner, source);
     originalTabsDraw(owner, renderer, x, y);
 }
 void* __fastcall deleteTabs(void* owner, unsigned flags) {
@@ -2135,7 +2166,11 @@ void __fastcall drawParameterLabel(void* owner, void* renderer, float x, float y
                     const bool ambiguous = factoryTextDictionary.find(text(source)) != factoryTextDictionary.end();
                     const bool builtin = !(read<uint32_t>(entries + static_cast<size_t>(index) * 0x50 + 8) & 0x500000);
                     const bool scopedLabel = builtinLabelSources.find(text(source)) != builtinLabelSources.end();
-                    const bool factory = !builtin && (ambiguous || scopedLabel) && factoryParameterList(dialog, list);
+                    auto look = read<Byte*>(static_cast<Byte*>(owner) + 0x78);
+                    const bool constantLabel = look && read<void**>(look) == parameterLabelLookTable &&
+                        !read<void*>(look + 0xa8);
+                    const bool factory = !builtin && (ambiguous || scopedLabel || constantLabel) &&
+                        factoryParameterList(dialog, list);
                     // A factory parameter can share a caption with a brand or
                     // another control. Its exact key/label pair is eligible
                     // only after the complete original factory schema matches.
@@ -2145,13 +2180,19 @@ void __fastcall drawParameterLabel(void* owner, void* renderer, float x, float y
                         const std::string key(text(source));
                         if (builtinLabelDictionary.find(key + "|" + label) != builtinLabelDictionary.end()) {
                             builtinLabelKey = key;
-                            auto look = read<Byte*>(static_cast<Byte*>(owner) + 0x78);
-                            if (look && read<void**>(look) == parameterLabelLookTable && !read<void*>(look + 0xa8)) {
-                                context.look = look; context.source = label; context.key = key;
-                                context.scope = builtin ? SelectorScope::builtin : SelectorScope::factory;
-                                context.factory = ambiguous && factory;
-                            }
                         }
+                        // The key accessor reused source; restore the exact
+                        // model label before setting a synchronous paint scope.
+                        assignUtf8(source, label.c_str(), static_cast<int64_t>(label.size()), -1);
+                    }
+                    // Multiparm headers have no UI_Value subscription. Their
+                    // already verified parent still proves the original label
+                    // and ownership even when no key-specific alias is needed.
+                    if (constantLabel && (builtin || factory)) {
+                        context.look = look; context.source = std::string(text(source));
+                        context.key = builtinLabelKey;
+                        context.scope = builtin ? SelectorScope::builtin : SelectorScope::factory;
+                        context.factory = ambiguous && factory;
                     }
                     destroyString(source);
                     factoryTextScope = ambiguous && factory;
@@ -2357,7 +2398,8 @@ void __fastcall drawNodeCaption(void* view, void* renderer, float x, float y) {
 }
 void __fastcall drawNodeCaptionString(void* font, void* renderer, void* source) {
     const auto value = text(source);
-    std::string display(value);
+    // Allocate a copy only when a verified alias is actually substituted.
+    std::string display;
     if (nodeCaptionSubject && !outputDepth && enabled.load()) {
         const auto item = nodeDictionary.find(nativeClass(nodeCaptionSubject));
         if (item != nodeDictionary.end()) {
@@ -2383,11 +2425,12 @@ void __fastcall drawNodeCaptionString(void* font, void* renderer, void* source) 
             }
         }
     }
+    const auto painted = display.empty() ? value : std::string_view(display);
     recordHelpText(outputDepth ? "node-caption-output" : nodeCaptionSubject ? "node-caption" : "floater-caption",
-                   value, display);
+                   value, painted);
     if (nodeCaptionSubject && !outputDepth)
         font = displayFont(font, "node-caption-font");
-    if (display == value) { originalNodeCaptionString(font, renderer, source); return; }
+    if (painted == value) { originalNodeCaptionString(font, renderer, source); return; }
     alignas(8) Byte temporary[16]{};
     constructString(temporary);
     assignUtf8(temporary, display.c_str(), static_cast<int64_t>(display.size()), -1);
@@ -2411,7 +2454,7 @@ void __fastcall drawNodeViewer(void* view, void* renderer, float x, float y) {
 void* __fastcall translatedNodeIcon(void* look, void* output) {
     auto result = original(look, output);
     const auto value = text(result);
-    std::string display(value);
+    std::string display;
     if (nodeIconSubject && !outputDepth && enabled.load()) {
         const auto type = nodeIconDictionary.find(nativeClass(nodeIconSubject));
         if (type != nodeIconDictionary.end()) {
@@ -2419,11 +2462,12 @@ void* __fastcall translatedNodeIcon(void* look, void* output) {
             if (icon != type->second.end()) display = icon->second;
         }
     }
+    const auto painted = display.empty() ? value : std::string_view(display);
     recordHelpText(outputDepth ? "node-icon-output" : nodeIconSubject ? "node-icon" : "unbound-icon",
-                   value, display);
+                   value, painted);
     // This getter returns a native temporary; assignment detaches shared backing.
     // The look's abbreviation and the operator's model remain untouched.
-    if (display != value) assignUtf8(result, display.c_str(), static_cast<int64_t>(display.size()), -1);
+    if (painted != value) assignUtf8(result, display.c_str(), static_cast<int64_t>(display.size()), -1);
     return result;
 }
 _Ret_writes_bytes_maybenull_(30) Byte* allocateRelay(Byte* call, void* target) {
@@ -2485,7 +2529,7 @@ bool prepareParameterTextEntry(Byte* function, WideCallPatch& patch) {
     return true;
 }
 bool prepareCall(Byte* call, Byte* relay, CallPatch& patch) {
-    if (!call || *call != 0xe8) return false;
+    if (!TDCode::contains(image.code.begin, image.code.size, call, 5) || *call != 0xe8) return false;
     const auto displacement = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(call + 5);
     if (displacement < std::numeric_limits<int32_t>::min() || displacement > std::numeric_limits<int32_t>::max())
         return false;
@@ -2515,7 +2559,7 @@ bool applyCall(const CallPatch& patch, bool install) {
     return changed && protectedAgain;
 }
 bool prepareWideCall(Byte* call, Byte* relay, size_t length, WideCallPatch& patch) {
-    if (!call || (length != 5 && length != 6) ||
+    if ((length != 5 && length != 6) || !TDCode::contains(image.code.begin, image.code.size, call, length) ||
         (length == 5 && *call != 0xe8) || !IsProcessorFeaturePresent(PF_COMPARE_EXCHANGE128)) return false;
     const auto displacement = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(call + 5);
     if (displacement < std::numeric_limits<int32_t>::min() || displacement > std::numeric_limits<int32_t>::max()) return false;
@@ -2828,69 +2872,11 @@ bool rejectInstallation(const wchar_t* reason) {
     }
     return false;
 }
-bool boundedResource(const std::filesystem::path& path, uintmax_t maximum) {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    return !error && size && size <= maximum;
-}
-bool loadFactorySchemas(const std::filesystem::path& path) {
-    if (!boundedResource(path, 16 * 1024 * 1024)) return false;
-    std::ifstream input(path, std::ios::binary);
-    std::string line;
-    if (!std::getline(input, line) || line != "TDCH_FACTORY_UI_V1") return false;
-    while (std::getline(input, line)) {
-        if (line.empty() || line.size() > 131072 || line.size() % 2 || factorySchemas.size() >= 4096) return false;
-        std::string schema;
-        schema.reserve(line.size() / 2);
-        for (size_t index = 0; index < line.size(); index += 2) {
-            unsigned value = 0;
-            for (size_t digit = index; digit < index + 2; ++digit) {
-                const char ch = line[digit];
-                if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
-                value = value * 16 + static_cast<unsigned>(ch <= '9' ? ch - '0' : ch - 'a' + 10);
-            }
-            schema.push_back(static_cast<char>(value));
-        }
-        size_t offset = 0, fields = 0;
-        std::string previousKey;
-        while (offset < schema.size()) {
-            size_t length = 0, digits = 0;
-            while (offset < schema.size() && schema[offset] >= '0' && schema[offset] <= '9') {
-                length = length * 10 + static_cast<size_t>(schema[offset++] - '0');
-                if (++digits > 5 || length > 4096) return false;
-            }
-            if (!digits || offset == schema.size() || schema[offset++] != ':' || length > schema.size() - offset ||
-                (!(fields % 2) && length > 1024) || fields >= 8192)
-                return false;
-            const auto field = schema.substr(offset, length);
-            if (field.find('\0') != std::string::npos || (!length && !(fields % 2)) ||
-                (length && !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, field.c_str(),
-                                               static_cast<int>(length), nullptr, 0))) return false;
-            if (!(fields % 2)) {
-                if (!previousKey.empty() && field <= previousKey) return false;
-                previousKey = field;
-            }
-            ++fields;
-            offset += length;
-        }
-        if (!fields || fields % 2 || !factorySchemas.emplace(std::move(schema)).second) return false;
-    }
-    return !input.bad() && !factorySchemas.empty();
-}
 bool loadDictionary(const wchar_t* path) {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    if (error || !size || size > 16 * 1024 * 1024) return false;
-    std::ifstream in{std::filesystem::path(path), std::ios::binary};
-    if (!in) return false;
-    // Read one byte beyond the validated snapshot size to reject growth or
-    // truncation without allowing a changing file to allocate unbounded memory.
-    std::string json(static_cast<size_t>(size) + 1, '\0');
-    in.read(json.data(), static_cast<std::streamsize>(json.size()));
-    if (in.bad() || in.gcount() != static_cast<std::streamsize>(size)) return false;
-    json.resize(static_cast<size_t>(size));
+    std::string json;
+    if (!readResource(path, 16 * 1024 * 1024, json)) return false;
     std::map<std::string, std::string, std::less<>> entries;
-    if (in.bad() || !TDCHDictionary::Parse(json, entries)) return false;
+    if (!TDCHDictionary::Parse(json, entries)) return false;
     for (auto& entry : entries) {
         auto source = entry.first;
         auto target = std::move(entry.second);
@@ -2966,6 +2952,7 @@ extern "C" __declspec(dllexport) int TDCH_DiagnosticFontPixels(int value) {
 #endif
 extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPath, const wchar_t* profilePath) {
     std::lock_guard<std::mutex> initializationGuard(initializationMutex);
+    initializationPending = false;
     if (initializationState == InitializationState::ready) return static_cast<int>(slots.size() + 1);
     if (initializationState == InitializationState::rollbackFailed) return 0;
     if (!dictionaryPath || !profilePath) { failure = L"Missing resource path"; return 0; }
@@ -3000,13 +2987,14 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
         templateCatalog.add(wide(pair.first), wide(pair.second));
     }
     matchingCatalog.finalize();
-    if (!loadFactorySchemas(std::filesystem::path(profilePath).parent_path() / "palette-ui-v1.templates")) {
+    if (!TDCHResources::loadFactorySchemas(std::filesystem::path(profilePath).parent_path() / "palette-ui-v1.templates", factorySchemas)) {
         failure = L"Invalid factory parameter definitions"; return 0;
     }
     // Current resources have one complete interface contract. Older truncated
     // profiles and trailing fields are rejected instead of silently accepted.
-    if (!boundedResource(profilePath, 256 * 1024)) { failure = L"Invalid native interface profile size"; return 0; }
-    std::ifstream profileFile{std::filesystem::path(profilePath)};
+    std::string profileSnapshot;
+    if (!readResource(profilePath, 256 * 1024, profileSnapshot)) { failure = L"Invalid native interface profile size or snapshot"; return 0; }
+    std::istringstream profileFile(profileSnapshot);
     std::string profileText, profileLine, captionAnchorDefinition;
     size_t interfaceCount = 0;
     while (std::getline(profileFile, profileLine)) {
@@ -3194,12 +3182,11 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     auto captionTableReference = windowOwner ? windowOwner + 0x71 : nullptr;
     if (!captionFunction || !windowOwner || captionTables.size() != 1 || nodeTables.size() != 1 ||
         windowTables.size() != 1 || !slotFor(captionTables.front(), captionFunction) ||
-        !image.contains(windowOwner + 0x8f, sizeof(ownerStore)) ||
-        std::memcmp(windowOwner + 0x8f, ownerStore, sizeof(ownerStore)) ||
+        !codeBytes(windowOwner, 0x8f, ownerStore) ||
         ownerTableReference + 7 + read<int32_t>(ownerTableReference + 3) != reinterpret_cast<Byte*>(windowTables.front()) ||
         captionTableReference + 7 + read<int32_t>(captionTableReference + 3) != reinterpret_cast<Byte*>(captionTables.front()) ||
-        std::memcmp(captionFunction + 0x1f, titleStore, sizeof(titleStore)) ||
-        std::memcmp(captionFunction + 0xd9, hwndRead, sizeof(hwndRead))) {
+        !codeBytes(captionFunction, 0x1f, titleStore) ||
+        !codeBytes(captionFunction, 0xd9, hwndRead)) {
         failure = L"System native window caption boundary is unknown"; return 0;
     }
     std::string paragraphRecordPattern;
@@ -3242,7 +3229,9 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
             image.base + entry->BeginAddress == tooltipShow;
     };
     auto dataPointer = [&](Byte* instruction, size_t size, const std::vector<Byte>& opcode) -> void** {
-        if (!instruction || std::memcmp(instruction, opcode.data(), opcode.size())) return nullptr;
+        if (size < 7 || opcode.size() > size ||
+            !TDCode::contains(image.code.begin, image.code.size, instruction, size) ||
+            std::memcmp(instruction, opcode.data(), opcode.size())) return nullptr;
         auto target = instruction + size + read<int32_t>(instruction + 3);
         if (target < image.data.begin || target + sizeof(void*) > image.data.begin + image.data.size ||
             reinterpret_cast<uintptr_t>(target) % alignof(void*)) return nullptr;
@@ -3259,8 +3248,8 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
         secondaryTooltipPointer == tooltipOwnerPointer || parameterLabels.size() != 1 || labelLooks.size() != 1 ||
         parameterHelpSlot != parameterLabels.front() + 131 || vectorHelpSlot != vectorTables.front() + 20 ||
         !slotFor(labelLooks.front(), getter) ||
-        std::memcmp(tooltipShow + 0x74, tooltipGetCall, sizeof(tooltipGetCall)) ||
-        !parameterHelpSlot || std::memcmp(*parameterHelpSlot, parameterHelpBinding, sizeof(parameterHelpBinding)) ||
+        !codeBytes(tooltipShow, 0x74, tooltipGetCall) ||
+        !parameterHelpSlot || !codeBytes(static_cast<Byte*>(*parameterHelpSlot), 0, parameterHelpBinding) ||
         directCall(tooltipEnd + 0x3f) != destructor || directCall(tooltipEnd + 0x49) != destructor) {
         failure = L"Native parameter tooltip display boundary is unknown"; return 0;
     }
@@ -3279,10 +3268,11 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     if (panelHelpTables.size() != 1 || !panelHelpUpdateSlot || !panelHelpNotifySlot || !panelHelpDeleteSlot ||
         panelHelpUpdateSlot != panelHelpTables.front() + 30 ||
         panelHelpNotifySlot != panelHelpTables.front() + 29 || panelHelpDeleteSlot != panelHelpTables.front() ||
-        !image.contains(panelHelpUpdateFunction, 0x113) || !image.contains(panelHelpNotifyFunction, 32) ||
-        std::memcmp(panelHelpUpdateFunction + 0x2e, panelHelpNodeRead, sizeof(panelHelpNodeRead)) ||
-        std::memcmp(panelHelpUpdateFunction + 0xfa, panelHelpWidgetRead, sizeof(panelHelpWidgetRead)) ||
-        std::memcmp(panelHelpNotifyFunction + 0xa, panelHelpNotifyRead, sizeof(panelHelpNotifyRead)) ||
+        !TDCode::contains(image.code.begin, image.code.size, panelHelpUpdateFunction, 0x113) ||
+        !TDCode::contains(image.code.begin, image.code.size, panelHelpNotifyFunction, 32) ||
+        !codeBytes(panelHelpUpdateFunction, 0x2e, panelHelpNodeRead) ||
+        !codeBytes(panelHelpUpdateFunction, 0xfa, panelHelpWidgetRead) ||
+        !codeBytes(panelHelpNotifyFunction, 0xa, panelHelpNotifyRead) ||
         panelHelpNotifyFunction[0x18] != 0xe9 ||
         panelHelpNotifyFunction + 0x1d + read<int32_t>(panelHelpNotifyFunction + 0x19) != tooltipShow) {
         failure = L"Native panel help source boundary is unknown"; return 0;
@@ -3310,8 +3300,8 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     if (!nodeDrawSlot || !nodeOwner || !nodeInfoSlot || !nodeString || infoTables.size() != 1 ||
         slotFor(infoTables.front(), *nodeInfoSlot) != nodeInfoSlot ||
         !nodeStringCall ||
-        std::memcmp(nodeOwner + 0x257, bindingMember, sizeof(bindingMember)) ||
-        std::memcmp(nodeOwner + 0x2ac, infoMember, sizeof(infoMember))) {
+        !codeBytes(nodeOwner, 0x257, bindingMember) ||
+        !codeBytes(nodeOwner, 0x2ac, infoMember)) {
         failure = L"Network node caption display boundary is unknown"; return 0;
     }
     std::string nodeViewerPattern, tileNodePattern;
@@ -3362,10 +3352,8 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
         slotFor(tabsTables.front(), *tabsDeleteSlot) != tabsDeleteSlot ||
         !tabShapeCall ||
         !callTo(static_cast<Byte*>(*tabsLayoutSlot), glyphWidth, "tab-glyph-width-call") ||
-        !image.contains(static_cast<Byte*>(*tabsLayoutSlot) + 0xc4, sizeof(tabsLayoutBindingRead)) ||
-        !image.contains(static_cast<Byte*>(*tabsDrawSlot) + 0xda, sizeof(tabsDrawBindingRead)) ||
-        std::memcmp(static_cast<Byte*>(*tabsLayoutSlot) + 0xc4, tabsLayoutBindingRead, sizeof(tabsLayoutBindingRead)) ||
-        std::memcmp(static_cast<Byte*>(*tabsDrawSlot) + 0xda, tabsDrawBindingRead, sizeof(tabsDrawBindingRead)) ||
+        !codeBytes(static_cast<Byte*>(*tabsLayoutSlot), 0xc4, tabsLayoutBindingRead) ||
+        !codeBytes(static_cast<Byte*>(*tabsDrawSlot), 0xda, tabsDrawBindingRead) ||
         slotFor(thumbTables.front(), *toggleSlot) != toggleSlot) {
         failure = L"Display text measurement boundary is unknown"; return 0;
     }
@@ -3485,8 +3473,7 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     const Byte parameterValueRead[] = {0x48,0x8b,0x8f,0xa8,0,0,0};
     auto parameterDraw = parameterLabelDrawSlot ? static_cast<Byte*>(*parameterLabelDrawSlot) : nullptr;
     if (!parameterDraw || slotFor(parameterLabelLooks.front(), *parameterLabelDrawSlot) != parameterLabelDrawSlot ||
-        !image.contains(parameterDraw + 0x1dd, sizeof(parameterValueRead)) ||
-        std::memcmp(parameterDraw + 0x1dd, parameterValueRead, sizeof(parameterValueRead)) ||
+        !codeBytes(parameterDraw, 0x1dd, parameterValueRead) ||
         codeGraph(parameterDraw).callsTo(static_cast<Byte*>(*plainDrawSlot)).size() != 3) {
         failure = L"Parameter label cached text drawing boundary is unknown"; return 0;
     }
@@ -3503,8 +3490,7 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
         slotFor(popupLooks.front(), *popupMeasureSlot) != popupMeasureSlot || slotFor(popupLooks.front(), *popupDrawSlot) != popupDrawSlot ||
         !slotFor(popupLooks.front(), getter) || !slotFor(popupLooks.front(), fontGetter) ||
         !callTo(static_cast<Byte*>(*popupMeasureSlot), static_cast<Byte*>(*plainMeasureSlot), "popup-measure-call") ||
-        !image.contains(static_cast<Byte*>(*popupDrawSlot) + 0x5d, sizeof(popupOwnerRead)) ||
-        std::memcmp(static_cast<Byte*>(*popupDrawSlot) + 0x5d, popupOwnerRead, sizeof(popupOwnerRead))) {
+        !codeBytes(static_cast<Byte*>(*popupDrawSlot), 0x5d, popupOwnerRead)) {
         failure = L"Expanded parameter menu drawing boundary is unknown"; return 0;
     }
     std::string labeledMeasurePattern;
@@ -3535,9 +3521,15 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     }
     auto controller = read<Byte*>(controllerSlot);
     void* refreshBinding[2]{};
-    if (!controller || !ReadProcessMemory(GetCurrentProcess(), controller + refreshLayout.member,
-            refreshBinding, sizeof(refreshBinding), nullptr) ||
-        refreshBinding[0] != refreshCallback || !refreshBinding[1]) {
+    if (controller && !ReadProcessMemory(GetCurrentProcess(), controller + refreshLayout.member,
+            refreshBinding, sizeof(refreshBinding), nullptr)) {
+        failure = L"Native UI refresh controller is unreadable"; return 0;
+    }
+    if (refreshBinding[0] && refreshBinding[0] != refreshCallback) {
+        failure = L"Native UI refresh callback is incompatible"; return 0;
+    }
+    if (!controller || !refreshBinding[0] || !refreshBinding[1]) {
+        initializationPending = true;
         failure = L"Native UI refresh callback is not ready"; return 0;
     }
     auto noneSlot = refreshLayout.noneSlot;
@@ -3550,8 +3542,12 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     auto acquire = reinterpret_cast<AcquireScriptLock>(GetProcAddress(scriptModule, "PyGILState_Ensure"));
     auto release = reinterpret_cast<ReleaseScriptLock>(GetProcAddress(scriptModule, "PyGILState_Release"));
     auto ready = reinterpret_cast<ScriptRuntimeReady>(GetProcAddress(scriptModule, "Py_IsInitialized"));
-    if (!acquire || !release || !ready || !ready()) {
+    if (!acquire || !release || !ready) {
         failure = L"Native UI refresh script lock is unavailable"; return 0;
+    }
+    if (!ready()) {
+        initializationPending = true;
+        failure = L"Native UI refresh script runtime is not ready"; return 0;
     }
     refreshController = reinterpret_cast<void**>(controllerSlot);
     refreshBindingOffset = refreshLayout.member;
@@ -3781,6 +3777,15 @@ extern "C" __declspec(dllexport) int TDCH_Initialize(const wchar_t* dictionaryPa
     failure.clear();
     return static_cast<int>(slots.size() + 1);
 }
+extern "C" int TDCH_InitializationPending() { return initializationPending; }
+extern "C" void TDCH_RefreshWindowCaptions() {
+    if (initializationState != InitializationState::ready) return;
+    refreshCaptions();
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM) -> BOOL {
+        if (IsWindowVisible(window)) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        return TRUE;
+    }, 0);
+}
 extern "C" int TDCH_RunMenuSource(const char* source) {
     if (!source || strlen(source) > 65536 || !menuScriptRuntime || !acquireScriptLock ||
         !releaseScriptLock || !scriptRuntimeReady || !scriptRuntimeReady()) return 0;
@@ -3810,8 +3815,8 @@ extern "C" __declspec(dllexport) int TDCH_WriteCompatibilityReport(const wchar_t
 
 extern "C" __declspec(dllexport) void TDCH_SetEnabled(int value) {
     if (initializationState != InitializationState::ready) { enabled = false; return; }
-    // Private native display objects belong to the initialization/UI thread.
-    // The language control posts to that thread instead of mutating from its worker.
+    // Private native display objects belong to the SDK initialization thread.
+    // The language control queues requests for that thread's frame callback.
     if (GetCurrentThreadId() != displayThread.load()) return;
     const bool next = value != 0;
     if (enabled.exchange(next) == next) return;

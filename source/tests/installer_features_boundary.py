@@ -12,6 +12,7 @@ import tempfile
 import subprocess
 import uuid
 import winreg as R
+from datetime import datetime, timedelta
 
 sys.dont_write_bytecode = True
 from installer_boundary import private_process, digest
@@ -143,23 +144,16 @@ def main():
     try:
         if args.previous_installer:
             code = private_process(args.previous_installer, ['/VERYSILENT', '/SUPPRESSMSGBOXES',
-                '/NORESTART', '/DIR=' + str(host), '/TASKS=', '/LOG=' + str(root / 'owned-tsv.log')])
+                '/NORESTART', '/DIR=' + str(host), '/TASKS=', '/LOG=' + str(root / 'previous-json.log')])
             assert code == 0
-            results.append({'step': 'owned-tsv-installed', 'exit': code})
+            results.append({'step': 'previous-json-installed', 'exit': code})
+            before_settings = (payload / 'settings.ini').read_bytes()
+            before_dictionary = (payload / 'translations/dictionary_zh.json').read_bytes()
+            setup(previous['version'] + '-to-' + info['version'] + '-upgrade', tasks='')
+            assert (payload / 'settings.ini').read_bytes() == before_settings
+            assert (payload / 'translations/dictionary_zh.json').read_bytes() == before_dictionary
+            uninstall(info['version'] + '-upgrade-uninstalled')
             old_dictionary = payload / 'translations/ui.tsv'
-            with old_dictionary.open('a', encoding='utf-8') as stream:
-                stream.write('\nUser modified main dictionary\t用户修改的主词库\n')
-            old_hash = digest(old_dictionary)
-            setup('owned-tsv-to-json-upgrade', tasks='')
-            config = configparser.ConfigParser()
-            config.read(payload / '.inno/install-state.ini', encoding='mbcs')
-            recovery = Path(config['Install']['LegacyRecovery'])
-            assert recovery.is_relative_to(payload / '.inno/legacy-backups')
-            recovered_dictionary = recovery / 'translations/ui.tsv'
-            assert digest(recovered_dictionary) == old_hash and not old_dictionary.exists()
-            assert json.loads((payload / 'translations/dictionary_zh.json').read_text('utf-8'))['translations']['Movie File In'] == '视频文件输入'
-            uninstall('json-after-tsv-upgrade-uninstalled')
-            assert recovered_dictionary.is_file() and digest(recovered_dictionary) == old_hash
             setup('fresh-json-with-user-tsv', tasks='')
             old_dictionary.write_text('Independent user file\n', 'utf-8')
             independent_hash = digest(old_dictionary)
@@ -197,6 +191,37 @@ def main():
                 output.write('\n[User]\nKeep=1\n')
             user = payload / 'translations/user-dictionary.tsv'
             user.write_text('user data', 'utf-8')
+            if label == 'absent':
+                # An ordinary file at the next snapshot name is not ours to
+                # overwrite. Cover a bounded clock interval while setup runs.
+                backups = payload / '.inno/backups'
+                backups.mkdir(parents=True, exist_ok=True)
+                now = datetime.now()
+                collisions = [backups / (now + timedelta(seconds=i)).strftime('%Y%m%d-%H%M%S') for i in range(-3, 121)]
+                for path in collisions:
+                    path.write_bytes(b'user snapshot-name collision')
+                unowned_backup = backups / '20000101-000000'
+                unowned_backup.mkdir()
+                sentinel = unowned_backup / 'TDChinese.dll'
+                sentinel.write_bytes(b'user directory with payload filename')
+                modified_backup = backups / '20000102-000000'
+                modified_backup.mkdir()
+                modified = modified_backup / 'TDChinese.dll'
+                modified.write_bytes(b'user modified backup')
+                state = configparser.ConfigParser()
+                state.read(payload / '.inno/install-state.ini', encoding='mbcs')
+                marker = modified_backup / 'snapshot.ini'
+                marker.write_text('[Snapshot]\nOwner=' + state['Install']['Owner'] +
+                                  '\n[Files]\nTDChinese.dll=' + '0' * 64 + '\n', 'ascii')
+                setup('snapshot-file-collision-upgrade')
+                assert all(path.read_bytes() == b'user snapshot-name collision' for path in collisions)
+                assert sentinel.read_bytes() == b'user directory with payload filename'
+                assert modified.read_bytes() == b'user modified backup' and marker.is_file()
+                for path in collisions:
+                    path.unlink()  # Exact files created by this fixture.
+                sentinel.unlink(); unowned_backup.rmdir()
+                modified.unlink(); marker.unlink(); modified_backup.rmdir()
+                backups.rmdir()
             setup(label + '-upgrade')
             assert 'Pre-install recovery snapshot:' in (root / (label + '-upgrade.log')).read_text('utf-8-sig')
             assert not (payload / '.inno/backups').exists()
@@ -238,12 +263,21 @@ def main():
                 assert R.QueryValueEx(key, PROGID) == (original, kind)
             clear()
         write(PROGID, 'foreign class')
-        setup('foreign-association-rejected-before-files', expected=1)
-        assert read(PROGID) == 'foreign class' and not (payload / 'TDChinese.dll').exists()
+        setup('foreign-association-warning-core-installed')
+        assert read(PROGID) == 'foreign class' and (payload / 'TDChinese.dll').is_file()
+        config = configparser.ConfigParser()
+        config.read(payload / '.inno/install-state.ini', encoding='mbcs')
+        assert config['Install']['Warnings']
+        uninstall('foreign-association-core-uninstall')
+        assert read(PROGID) == 'foreign class'
         clear()
         write('.toe', b'invalid string type', kind=R.REG_BINARY)
-        setup('invalid-association-rejected-before-files', expected=1)
-        assert read('.toe') == b'invalid string type' and not (payload / 'TDChinese.dll').exists()
+        setup('invalid-association-warning-core-installed')
+        assert read('.toe') == b'invalid string type' and (payload / 'TDChinese.dll').is_file()
+        config.read(payload / '.inno/install-state.ini', encoding='mbcs')
+        assert config['Install']['Warnings']
+        uninstall('invalid-association-core-uninstall')
+        assert read('.toe') == b'invalid string type'
         clear()
         # Pre-existing unowned payload is rejected, without overwriting it.
         unowned = payload / 'TDChinese.dll'

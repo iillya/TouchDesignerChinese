@@ -98,12 +98,25 @@ DrawLook = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p, C.c_float, C.c_float, C.c_f
 draw_row_look = DrawLook(qword(look_table + 8 * 8))
 layout_strip = Unary(qword(strip_table + 30 * 8))
 builder_address = qword(owner_table + 46 * 8)
-assert builder_address == base + 0x1e01e10
-assert direct(builder_address + 0x91e) == base + 0x1edf3b0
+# Resolve the final base delegate by its bounded call/epilogue structure.
+# Absolute RVAs change when the host is rebuilt. Never call an unknown shape.
+builder_function = pe.containing_function(builder_address - base)
+assert builder_function and builder_function[0] == builder_address - base
+builder_size = builder_function[1] - builder_function[0]
+assert 64 < builder_size < 16384
+tail_start = builder_size - 64
+tail = memory(builder_address + tail_start, 64)
+delegate_calls = list(re.finditer(
+    rb'\x90\x49\x8b\xd5\x48\x8b\xce\xe8....\x4c\x8d\x9c\x24\xa8\x00\x00\x00',
+    tail, re.DOTALL))
+assert len(delegate_calls) == 1
+delegate_call = builder_address + tail_start + delegate_calls[0].start() + 7
 assert qword(look_table + 2 * 8) == signature(79)
 assert qword(look_table + 10 * 8) == signature(80)
 BuildRows = C.CFUNCTYPE(None, C.c_void_p, C.c_void_p)(builder_address)
-delegate = direct(builder_address + 0x91e)
+delegate = direct(delegate_call)
+delegate_prefix = bytes.fromhex('48895c2408574883ec2080497008')
+assert memory(delegate, len(delegate_prefix)) == delegate_prefix
 delegate_bytes = memory(delegate, 10)
 assert delegate_bytes == bytes.fromhex('48895c2408574883ec20')
 native = C.CDLL(str(build / 'TDChinese.dll'))

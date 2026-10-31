@@ -95,9 +95,6 @@ Name: "{#StartMenuShortcutDir}\{#StartMenuShortcutPrefix}TouchDesigner 中文版
 [Code]
 var
   PayloadNames: TArrayOfString;
-  LegacyRecovery: String;
-  LegacyUninstaller: String;
-  RetiredDictionarySHA256: String;
 
 function CheckTargetEx(Directory: String; CheckVersion, CheckRunning: Boolean; Message: String; Capacity: Cardinal): Boolean;
 external 'CheckTargetEx@files:support.dll stdcall setuponly';
@@ -106,8 +103,6 @@ external 'QueryInstallProcesses@files:support.dll stdcall setuponly';
 function StopInstallProcesses(Directory: String; var Stopped: Cardinal; Message: String; Capacity: Cardinal): Boolean;
 external 'StopInstallProcesses@files:support.dll stdcall setuponly';
 
-function CheckTarget(Directory: String; CheckVersion: Boolean; Message: String; Capacity: Cardinal): Boolean;
-external 'CheckTarget@files:support.dll stdcall setuponly';
 function CheckTargetUninstall(Directory: String; CheckVersion: Boolean; Message: String; Capacity: Cardinal): Boolean;
 external 'CheckTarget@{app}\ChineseLauncher\.inno\support.dll stdcall uninstallonly delayload';
 procedure InitPayload;
@@ -130,7 +125,7 @@ function PreviousInstallDirectory(var Directory: String): Boolean;
 begin
   #ifdef TestMode
   Result := RegQueryStringValue(HKCU,
-    'Software\TouchDesignerChinese\InstallerTests\LegacyInstall',
+    'Software\TouchDesignerChinese\InstallerTests\PreviousInstall',
     'InstallLocation', Directory);
   #else
   Result := RegQueryStringValue(HKLM64,
@@ -180,7 +175,6 @@ begin
   if not Result then SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
 end;
 
-#include "migration.iss"
 #include "association.iss"
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -191,7 +185,6 @@ var
 begin
   InstallWarnings := '';
   AssociationReady := True;
-  LegacyReady := True;
   Result := ValidateDirectory(ExpandConstant('{app}'));
   if Result <> '' then Exit;
   RegisteredHere := False;
@@ -219,16 +212,6 @@ begin
     AssociationReady := False;
     Result := '';
   end;
-  if (ExistingOwner = '') and RegisteredHere and IsRegisteredLegacyInstall then begin
-    Result := EnsureInstallStopped(ExpandConstant('{app}'));
-    if Result <> '' then Exit;
-    try
-      MigrateRegisteredLegacyInstall;
-    except
-      Result := GetExceptionMessage;
-    end;
-    Exit;
-  end;
   if ExistingOwner = '' then begin
     { A fresh install may share this directory with user dictionaries, but it
       must never replace an existing file it cannot prove it owns. }
@@ -251,7 +234,6 @@ var
   I, Suffix: Integer;
   Source, Target, Base, Backup: String;
 begin
-  PreserveOwnedLegacyDictionary;
   Backup := '';
   for I := 0 to GetArrayLength(PayloadNames) - 1 do begin
     Source := InstallRoot + '\' + PayloadNames[I];
@@ -260,7 +242,7 @@ begin
         Base := InstallRoot + '\.inno\backups\' + GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
         Backup := Base;
         Suffix := 0;
-        while DirExists(Backup) do begin
+        while DirExists(Backup) or FileExists(Backup) do begin
           Suffix := Suffix + 1;
           Backup := Base + '-' + IntToStr(Suffix);
         end;
@@ -269,12 +251,20 @@ begin
       if not ForceDirectories(ExtractFileDir(Target)) or not CopyFile(Source, Target, True) or
         (GetSHA256OfFile(Source) <> GetSHA256OfFile(Target)) then
         RaiseException('无法完成升级前备份，未开始替换汉化文件：' + Source);
+      if not SetIniString('Files', PayloadNames[I], GetSHA256OfFile(Target), Backup + '\snapshot.ini') then
+        RaiseException('无法记录备份文件校验值，未开始替换汉化文件。');
     end;
   end;
   if (Backup <> '') and FileExists(StateFile) then
-    if not CopyFile(StateFile, Backup + '\install-state.ini', True) then
+    if not CopyFile(StateFile, Backup + '\install-state.ini', True) or
+       (GetSHA256OfFile(StateFile) <> GetSHA256OfFile(Backup + '\install-state.ini')) or
+       not SetIniString('Files', 'install-state.ini', GetSHA256OfFile(Backup + '\install-state.ini'), Backup + '\snapshot.ini') then
       RaiseException('无法备份旧安装记录，未开始替换汉化文件。');
-  if Backup <> '' then Log('Pre-install recovery snapshot: ' + Backup);
+  if Backup <> '' then begin
+    if not SetIniString('Snapshot', 'Owner', '{#ProductId}', Backup + '\snapshot.ini') then
+      RaiseException('无法确认备份归属，未开始替换汉化文件。');
+    Log('Pre-install recovery snapshot: ' + Backup);
+  end;
 end;
 
 #include "cleanup.iss"
@@ -289,18 +279,8 @@ begin
   if CurStep = ssPostInstall then begin
     if not SetIniString('Install', 'Owner', '{#ProductId}', StateFile) then
       RaiseException('文件已安装，但安装记录无法保存；请保留日志并重新运行安装器。');
-    if LegacyRecovery <> '' then begin
-      if not SetIniString('Install', 'LegacyRecovery', LegacyRecovery, StateFile) or
-         not SetIniString('Migration', 'Status', 'Installed', LegacyRecovery + '\migration.ini') then
-        RaiseException('新版已安装，但迁移记录未能保存；备份位于：' + LegacyRecovery);
-    end;
     try
       if AssociationReady then InstallFileAssociation;
-    except
-      AddInstallWarning(GetExceptionMessage);
-    end;
-    try
-      RemoveRetiredDictionary;
     except
       AddInstallWarning(GetExceptionMessage);
     end;

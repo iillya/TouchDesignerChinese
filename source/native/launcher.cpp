@@ -96,14 +96,19 @@ bool hostIsX64(const std::filesystem::path& path) {
         std::filesystem::is_regular_file(path.parent_path() / L"libTD.dll");
 }
 HWND targetWindow{};
-BOOL CALLBACK findWindow(HWND window, LPARAM) {
+DWORD targetThread{};
+BOOL CALLBACK findWindow(HWND window, LPARAM processId) {
+    DWORD owner{};
+    const DWORD thread = GetWindowThreadProcessId(window, &owner);
+    if (!thread || owner != static_cast<DWORD>(processId)) return TRUE;
     wchar_t classname[128]{};
     GetClassNameW(window, classname, 128);
     if (IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr &&
         std::wstring_view(classname).find(L"Touch") != std::wstring_view::npos) {
         RECT bounds{};
-        GetClientRect(window, &bounds);
-        if (bounds.right > 300 && bounds.bottom > 200) { targetWindow = window; return FALSE; }
+        if (GetClientRect(window, &bounds) && bounds.right > 300 && bounds.bottom > 200) {
+            targetWindow = window; targetThread = thread; return FALSE;
+        }
     }
     return TRUE;
 }
@@ -111,8 +116,10 @@ bool guiReady(const PROCESS_INFORMATION& process) {
     const ULONGLONG end = GetTickCount64() + 90000;
     while (GetTickCount64() < end && WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT) {
         WaitForInputIdle(process.hProcess, 250);
-        targetWindow = nullptr;
-        EnumThreadWindows(process.dwThreadId, findWindow, 0);
+        targetWindow = nullptr; targetThread = 0;
+        // Some hosts create the GUI on a secondary thread. Restrict the scan
+        // to our child PID, then attach to the thread that owns its real HWND.
+        EnumWindows(findWindow, static_cast<LPARAM>(process.dwProcessId));
         if (targetWindow) return true;
         Sleep(100);
     }
@@ -214,10 +221,11 @@ int launch() {
     HMODULE library = nullptr;
     HHOOK hook = nullptr;
     if (guiReady(process)) {
+        status->guiThreadId = targetThread;
         library = LoadLibraryExW((package / L"TDChinese.dll").c_str(), nullptr,
                                  LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto callback = library ? reinterpret_cast<HOOKPROC>(GetProcAddress(library, "TDCH_LaunchHook")) : nullptr;
-        if (callback) hook = SetWindowsHookExW(WH_GETMESSAGE, callback, library, process.dwThreadId);
+        if (callback) hook = SetWindowsHookExW(WH_GETMESSAGE, callback, library, targetThread);
         if (hook) {
             const ULONGLONG deadline = GetTickCount64() + 30000;
             while (InterlockedCompareExchange(&status->state, 0, 0) == 0 && GetTickCount64() < deadline &&

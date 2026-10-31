@@ -135,6 +135,17 @@ def hover():
 def clicks():
     assert (capture('leave') == images['normal']).all(), 'Leaving must restore the original appearance'
     language, author = root.op('language'), root.op('author')
+    # Call the real release callbacks after an input state changed between
+    # press and release. A stale event must not toggle or open a link/dialog.
+    for button in (language, author):
+        button.interactMouse(0.5, 0.5)
+        for parameter in (root.par.display, root.par.enable, button.par.enable):
+            parameter.val = False
+            module.release(button)
+            module.settings(button)
+            parameter.val = True
+        button.interactMouse(-1, -1)
+    assert actions == [], actions
     for wanted in (0, 1, 0, 1):
         language.interactMouse(0.5, 0.5, leftClick=1)
         pump_toggle()
@@ -161,6 +172,7 @@ def clicks():
         'blueGlyphsPainted': True, 'nukeHoverBlend': True, 'leaveRestoresAppearance': True,
         'deactivationClearsHover': True, 'actions': actions,
         'outsideReleaseCancels': True, 'authorRightClickDoesNotOpen': True,
+        'hiddenDisabledCallbacksIgnored': True,
         'originalMenuCommandsAndDefinitionsUnchanged': True, 'preferencesUnchanged': True,
         'authorOpeningInterceptedOnlyInFixture': True,
     }, ensure_ascii=False, indent=2), 'utf-8')

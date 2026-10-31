@@ -35,7 +35,7 @@ words = {'Add': '加法', 'Analyze': '分析', 'Blur': '模糊',
          'Remap': '重映射', 'Screen Grab': '屏幕捕获',
          'Video Device Out': '视频设备输出', 'Level': '色阶', 'Over': '上覆合成',
          'Under': '下覆合成', 'Inside': '内侧合成', 'Outside': '外侧合成',
-         'Lookup': '查表映射', 'Notch': 'Notch', 'Null': '空节点', 'SSAO': '环境光遮蔽'}
+         'Lookup': '查表映射', 'Notch': 'Notch', 'Null': '空节点', 'SSAO': '屏幕空间环境光遮蔽'}
 if family != 'TOP':
     words = {
         'SOP': {'Divide': '多边形分割', 'Project': '曲面投影', 'Profile': '轮廓曲线',

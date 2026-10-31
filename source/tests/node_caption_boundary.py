@@ -22,7 +22,7 @@ nodes = [network.create(kind) for kind in ('moviefileinTOP', 'constantCHOP', 'te
 custom = network.create('nullTOP', 'User_File')
 nodes.append(custom)
 expected = {node.name: label + node.name[len(node.type):] for node, label in zip(nodes,
-            ('视频文件输入', '常量', '文本', '常量', '立方体', '矩形', '基础组件'))}
+            ('视频文件输入', '常量', '文本', '常量', '长方体', '矩形', '基础组件'))}
 expected[custom.name] = '空节点 · User_File'
 # Sources below are project data even when their words occur in the UI dictionary.
 source = network.create('textDAT', 'user_script')

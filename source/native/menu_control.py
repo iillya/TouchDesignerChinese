@@ -23,8 +23,12 @@ def active():
 
 
 def update_hover():
+    if _native:
+        _native.TDCH_PollControls()
     root = owned_root()
     if not root:
+        if _native:
+            _native.TDCH_MenuReady(0)
         return
     enabled = active() and bool(root.par.display) and bool(root.par.enable)
     for button in root.panelChildren:
@@ -61,7 +65,8 @@ def report_layout():
 
 def release(button):
     root = owned_root()
-    if not root or button.parent() != root or not button.panel.inside:
+    if (not root or button.parent() != root or not button.panel.inside
+            or not root.par.display or not root.par.enable or not button.par.enable):
         return
     action = button.fetch('tdch.action', 0)
     if action in (1, 2):
@@ -70,7 +75,9 @@ def release(button):
 
 def settings(button):
     root = owned_root()
-    if root and button.parent() == root and button.fetch('tdch.action', 0) == 1 and button.panel.inside:
+    if (root and button.parent() == root and button.fetch('tdch.action', 0) == 1
+            and button.panel.inside and root.par.display
+            and root.par.enable and button.par.enable):
         _native.TDCH_MenuActivate(3)
 
 
@@ -87,7 +94,13 @@ def install():
     # Check the actual four-item Help group and native panel parent before
     # attaching anything. Never edit its definitions, commands or shortcuts.
     definition = menu.op('define')
-    if not definition or definition['button4', 1].val != 'Help' or menu.panelParent() != bar or wiki.panelParent() != bar:
+    help_cell = definition['button4', 1] if definition else None
+    font_cell = definition['font_size', 1] if definition else None
+    if help_cell is None or font_cell is None:
+        if _attempts < 120:
+            td.run(install, delayFrames=10)
+        return
+    if help_cell.val != 'Help' or menu.panelParent() != bar or wiki.panelParent() != bar:
         return
     existing = menu.parent().op(NAME)
     if existing:
@@ -100,7 +113,11 @@ def install():
         if not font_file.is_file():
             _native.TDCH_MenuReady(0)
             return
-        points = float(definition['font_size', 1])
+        points = float(font_cell)
+        widths = [_native.TDCH_MenuWidth(action, points) for action in (1, 2)]
+        if any(width <= 0 for width in widths):
+            _native.TDCH_MenuReady(0)
+            return
         root = menu.parent().create('containerCOMP', NAME)
         root.store('tdch.owner', OWNER)
         root.par.display = False
@@ -110,14 +127,12 @@ def install():
         root.par.spacing = 0
         root.par.bgalpha = 0
         root.par.cursor = 'pointer'
-        widths = []
         for action, caption in enumerate(CAPTIONS, 1):
             # A flat native panel gives QAction-style hover/release semantics;
             # a Button COMP has its own toggle state and opaque button face.
             button = root.create('containerCOMP', 'language' if action == 1 else 'author')
             button.store('tdch.action', action)
-            button.par.w = _native.TDCH_MenuWidth(action, points)
-            widths.append(int(button.par.w))
+            button.par.w = widths[action - 1]
             button.par.h.expr = 'parent().par.h'
             button.par.alignorder = action
             button.par.cursor = 'linkselect'
@@ -203,15 +218,25 @@ def install():
         raise
 
 
-def attach():
+def start():
+    result = _native.TDCH_SdkInitialize()
+    if result == 0:
+        td.run(start, delayFrames=10)
+    elif result > 0:
+        install()
+
+
+def attach(library_name='TDChinese.dll', native_handle=None):
     global _native
     kernel = C.WinDLL('kernel32')
     kernel.GetModuleHandleW.argtypes = [C.c_wchar_p]
     kernel.GetModuleHandleW.restype = C.c_void_p
-    handle = kernel.GetModuleHandleW('TDChinese.dll')
+    handle = native_handle or kernel.GetModuleHandleW(library_name)
     if not handle:
         return
-    native = C.CDLL('TDChinese.dll', handle=handle)
+    # These entry points can call back into the host SDK/Python runtime.
+    # Retain the SDK callback's GIL instead of releasing and reacquiring it.
+    native = C.PyDLL(library_name, handle=handle)
     native.TDCH_MenuWidth.argtypes = [C.c_int, C.c_double]
     native.TDCH_MenuWidth.restype = C.c_int
     native.TDCH_MenuReady.argtypes = [C.c_int]
@@ -219,5 +244,12 @@ def attach():
     native.TDCH_MenuLayoutResult.argtypes = [C.c_int]
     native.TDCH_MenuLayoutResult.restype = None
     native.TDCH_MenuActivate.argtypes = [C.c_int]
+    native.TDCH_SdkInitialize.argtypes = []
+    native.TDCH_SdkInitialize.restype = C.c_int
+    native.TDCH_PollControls.argtypes = []
+    native.TDCH_PollControls.restype = None
     _native = native
-    install()
+    # The native bootstrap may enter from a Windows startup message while the
+    # main window is still being constructed. Create SDK panels on a later
+    # TouchDesigner frame, after returning to its own update context.
+    td.run(start, delayFrames=1)

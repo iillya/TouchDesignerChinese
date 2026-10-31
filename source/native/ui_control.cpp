@@ -1,16 +1,22 @@
 #include "launch_protocol.h"
 #include "menu_control_source.h"
 #include "hotkey_dialog.h"
+#include "script_runtime.h"
+#include "language_switch.h"
 #include <filesystem>
 #include <atomic>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cmath>
 #include <shellapi.h>
 
 extern "C" int TDCH_Initialize(const wchar_t*, const wchar_t*);
+extern "C" int TDCH_InitializationPending();
 extern "C" const wchar_t* TDCH_Error();
 extern "C" void TDCH_SetEnabled(int);
+extern "C" int TDCH_Enabled();
+extern "C" void TDCH_RefreshWindowCaptions();
 extern "C" int TDCH_RunMenuSource(const char*);
 
 namespace {
@@ -21,42 +27,78 @@ std::atomic<bool> chinese{true};
 std::atomic<bool> controlsReady{false};
 std::atomic<bool> layoutResult{false};
 bool initialized = false;
+ULONGLONG nextInitializationAttempt{};
 std::atomic<DWORD> uiThread{0};
+std::atomic<DWORD> sdkThread{0};
+std::atomic<int> nativeCount{0};
+std::atomic<bool> languagePending{false};
+std::atomic<ULONGLONG> languageRequestedAt{0};
+tdch::LanguageSwitchSchedule languageSchedule;
+bool controlledLanguage{true};
+tdch::ScriptRuntime bootstrapRuntime;
+#if defined(TDCH_PLUGIN_BUILD)
+tdch::LaunchStatus pluginStatus{};
+std::atomic<bool> pluginMode{false}, pluginQueued{false}, pluginScheduled{false}, pluginClaimed{false};
+std::atomic<int> pluginPassive{0};
+HANDLE pluginInstance{}; // Pinned module/process lifetime; never unload live hooks.
+#endif
 std::array<bool, 256> consumedKeys{};
 std::atomic<UINT> toggleKey{tdch::hotkey::defaultKey};
-tdch::HotkeyDialog hotkeyDialog;
-UINT toggleMessage{}, settingsMessage{};
+tdch::HotkeyDialogThread hotkeyDialog;
+UINT toggleMessage{}, settingsMessage{}, captionMessage{};
 std::filesystem::path preference, hotkeyPreference;
-int64_t hostArea{};
+bool saveDisplayPreference(bool value) {
+    return preference.empty() || WritePrivateProfileStringW(L"Display", L"Chinese", value ? L"1" : L"0", preference.c_str()) != FALSE;
+}
+tdch::LanguagePreferenceQueue languagePreference(saveDisplayPreference);
 constexpr const wchar_t* languageCaption = L"中/英";
 constexpr const wchar_t* authorCaption = L"Bilibili 神说要凑数汉化";
 constexpr const wchar_t* authorUrl = L"https://space.bilibili.com/281243426?spm_id_from=333.1007.0.0";
 
-BOOL CALLBACK findHost(HWND window, LPARAM) {
+struct HostCandidate { HWND window{}; int64_t area{}; };
+BOOL CALLBACK findHost(HWND window, LPARAM context) {
+    DWORD process{};
+    GetWindowThreadProcessId(window, &process);
+    if (process != GetCurrentProcessId()) return TRUE;
     wchar_t classname[128]{};
     GetClassNameW(window, classname, 128);
     if (IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr &&
-        std::wstring(classname).find(L"Touch") != std::wstring::npos) {
+        (GetWindowLongPtrW(window, GWL_STYLE) & WS_SYSMENU) &&
+        std::wstring_view(classname).find(L"Touch") != std::wstring_view::npos) {
         RECT client{};
         if (GetClientRect(window, &client)) {
             const int64_t area = static_cast<int64_t>(client.right) * client.bottom;
-            if (area > hostArea) { host = window; hostArea = area; }
+            auto& candidate = *reinterpret_cast<HostCandidate*>(context);
+            if (area > candidate.area) candidate = {window, area};
         }
     }
     return TRUE;
 }
+HWND detectHost() {
+    HostCandidate candidate;
+    EnumWindows(findHost, reinterpret_cast<LPARAM>(&candidate));
+    return candidate.window;
+}
 void setLanguage(bool value) {
     chinese = value;
-    TDCH_SetEnabled(value);
-    if (!preference.empty()) WritePrivateProfileStringW(L"Display", L"Chinese", value ? L"1" : L"0", preference.c_str());
+    languageRequestedAt = GetTickCount64();
+    languagePending = true;
 }
+void publishLanguage(bool value, bool repaint) {
+    const bool changed = controlledLanguage != value;
+    controlledLanguage = value;
+    if (changed && !preference.empty()) languagePreference.request(value, GetTickCount64());
+    const HWND window = host;
+    if ((changed || repaint) && window && captionMessage) PostMessageW(window, captionMessage, 0, 0);
+}
+bool controlThread() { const DWORD current = GetCurrentThreadId(); return current == uiThread || current == sdkThread; }
 bool saveHotkey(UINT key, std::wstring& error) {
     if (!tdch::hotkey::save(hotkeyPreference, key, error)) return false;
     toggleKey = key;
     return true;
 }
 bool activateMenu(int action) {
-    if (GetCurrentThreadId() != uiThread || !controlsReady) return false;
+    if (!controlThread() || !controlsReady) return false;
     if (action == 1 || action == 3) {
         // Keep the same owning-thread command used by the keyboard shortcut.
         const HWND window = host;
@@ -94,8 +136,12 @@ LRESULT CALLBACK controlMessages(int code, WPARAM wparam, LPARAM lparam) {
         if (msg->message == settingsMessage && settingsMessage) {
             hotkeyDialog.open(module, host, toggleKey, saveHotkey);
             msg->message = WM_NULL;
-        } else if (msg->message == toggleMessage) {
+        } else if (msg->message == toggleMessage && toggleMessage) {
             setLanguage(msg->wParam == 2 ? !chinese : msg->wParam != 0);
+            msg->message = WM_NULL;
+        } else if (msg->message == captionMessage && captionMessage) {
+            if (!IsWindow(host)) host = detectHost();
+            TDCH_RefreshWindowCaptions();
             msg->message = WM_NULL;
         } else {
             const bool modified = (GetKeyState(VK_SHIFT) & 0x8000) || (GetKeyState(VK_CONTROL) & 0x8000) ||
@@ -106,11 +152,9 @@ LRESULT CALLBACK controlMessages(int code, WPARAM wparam, LPARAM lparam) {
             if (up && key < consumedKeys.size() && consumedKeys[key]) {
                 consumedKeys[key] = false;
                 msg->message = WM_NULL;
-            } else if (hotkeyDialog.filter(*msg, modified)) {
-                msg->message = WM_NULL;
             } else if (down && key < consumedKeys.size() &&
                        ((consumedKeys[key] && (msg->lParam & (1LL << 30))) ||
-                        (!hotkeyDialog.window() && key == toggleKey && !modified))) {
+                        (controlsReady && !hotkeyDialog.active() && key == toggleKey && !modified))) {
                 if (!(msg->lParam & (1LL << 30))) setLanguage(!chinese);
                 consumedKeys[key] = true;
                 msg->message = WM_NULL;
@@ -120,10 +164,12 @@ LRESULT CALLBACK controlMessages(int code, WPARAM wparam, LPARAM lparam) {
     return CallNextHookEx(messageHook, code, wparam, lparam);
 }
 bool installControls() {
+    if (messageHook) return true;
     uiThread = GetCurrentThreadId();
     toggleMessage = RegisterWindowMessageW(L"TouchDesignerChinese.DisplayLanguage.v1");
     settingsMessage = RegisterWindowMessageW(L"TouchDesignerChinese.HotkeySettings.v1");
-    if (!toggleMessage || !settingsMessage) return false;
+    captionMessage = RegisterWindowMessageW(L"TouchDesignerChinese.CaptionRefresh.v1");
+    if (!toggleMessage || !settingsMessage || !captionMessage) return false;
     messageHook = SetWindowsHookExW(WH_GETMESSAGE, controlMessages, nullptr, GetCurrentThreadId());
     if (!messageHook) return false;
     std::vector<wchar_t> folder(32768);
@@ -142,80 +188,244 @@ bool installControls() {
     }
     toggleKey = tdch::hotkey::load(hotkeyPreference);
     chinese = preference.empty() || GetPrivateProfileIntW(L"Display", L"Chinese", 1, preference.c_str()) != 0;
-    TDCH_SetEnabled(chinese);
-    EnumThreadWindows(GetCurrentThreadId(), findHost, 0);
-    return TDCH_RunMenuSource(tdch::menuBootstrap) != 0;
+    if (HWND window = detectHost()) host = window;
+    return true;
 }
+struct BootstrapStatus {
+    HANDLE mapping{};
+    tdch::LaunchStatus* value{};
+    BootstrapStatus() {
+        wchar_t token[256]{};
+        const DWORD length = GetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", token, 256);
+        if (!length || length >= 256) {
+#if defined(TDCH_PLUGIN_BUILD)
+            if (pluginMode) value = &pluginStatus;
+#endif
+            return;
+        }
+        mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, token);
+        if (!mapping) return;
+        value = static_cast<tdch::LaunchStatus*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(tdch::LaunchStatus)));
+        if (value && (value->version != tdch::protocolVersion || value->processId != GetCurrentProcessId())) {
+            UnmapViewOfFile(value); value = nullptr;
+        }
+    }
+    ~BootstrapStatus() { if (mapping) { if (value) UnmapViewOfFile(value); CloseHandle(mapping); } }
+    BootstrapStatus(const BootstrapStatus&) = delete;
+    BootstrapStatus& operator=(const BootstrapStatus&) = delete;
+    void fail(const wchar_t* message, DWORD error) {
+        if (!value) return;
+        value->error = error; wcsncpy_s(value->message, message, _TRUNCATE);
+        InterlockedExchange(&value->state, -1);
+    }
+};
+int __cdecl bootstrapOnInterpreter(void*) try {
+    BootstrapStatus status;
+    if (!status.value || InterlockedCompareExchange(&status.value->state, 0, 0) != 0) return 0;
+#if defined(TDCH_PLUGIN_BUILD)
+    if (pluginMode) {
+        if (!bootstrapRuntime.imported("td")) { pluginQueued = false; return 0; }
+        if (!installControls()) { status.fail(L"Plugin input controls could not be installed", GetLastError()); return 0; }
+        status.value->guiThreadId = uiThread;
+    }
+#endif
+    const auto source = tdch::menuBootstrap(reinterpret_cast<uintptr_t>(module));
+    if (!bootstrapRuntime.execute(source.c_str())) status.fail(L"SDK bootstrap could not be scheduled", ERROR_INVALID_DATA);
+#if defined(TDCH_PLUGIN_BUILD)
+    if (pluginMode) pluginScheduled = true;
+#endif
+    return 0; // Never propagate a pending-call exception into the user's script.
+} catch (...) {
+    BootstrapStatus status;
+    status.fail(L"SDK bootstrap could not be prepared", ERROR_NOT_ENOUGH_MEMORY);
+    return 0;
+}
+#if defined(TDCH_PLUGIN_BUILD)
+unsigned __stdcall waitForPluginRuntime(void*) try {
+    const auto deadline = GetTickCount64() + 120000;
+    while (GetTickCount64() < deadline && InterlockedCompareExchange(&pluginStatus.state, 0, 0) == 0) {
+        if (pluginScheduled) return 0;
+        if (!pluginQueued && detectHost() && bootstrapRuntime.resolve()) {
+            pluginQueued = true;
+            if (!bootstrapRuntime.enqueue(bootstrapOnInterpreter)) pluginQueued = false;
+        }
+        Sleep(100);
+    }
+    if (!pluginScheduled && InterlockedCompareExchange(&pluginStatus.state, 0, 0) == 0) {
+        BootstrapStatus status;
+        status.fail(L"Plugin could not reach the host SDK within 120 seconds", ERROR_TIMEOUT);
+    }
+    return 0;
+} catch (...) {
+    BootstrapStatus status;
+    status.fail(L"Plugin startup failed without attaching display interfaces", ERROR_NOT_ENOUGH_MEMORY);
+    return 1;
+}
+#endif
 }
 
+#if defined(TDCH_PLUGIN_BUILD)
+extern "C" __declspec(dllexport) int TDCH_PluginState() {
+    if (pluginPassive) return pluginPassive;
+    return pluginMode ? static_cast<int>(InterlockedCompareExchange(&pluginStatus.state, 0, 0)) : -2;
+}
+extern "C" __declspec(dllexport) const wchar_t* TDCH_PluginError() {
+    if (pluginPassive < 0) return L"Plugin startup could not be initialized";
+    return TDCH_PluginState() < 0 && pluginMode ? pluginStatus.message : L"";
+}
+extern "C" void TDCH_PluginStart() try {
+    if (pluginClaimed.exchange(true)) return;
+    if (GetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", nullptr, 0)) {
+        BootstrapStatus starter;
+        if (starter.value) { pluginPassive = 2; return; }
+        // project.load starts another process and can inherit its predecessor's
+        // token. Only a validated mapping for this PID means a starter is active.
+        if (!SetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", nullptr)) { pluginPassive = -2; return; }
+    }
+    wchar_t disabled[8]{};
+    if (GetEnvironmentVariableW(L"TDCH_PLUGIN_DISABLED", disabled, 8) == 1 && disabled[0] == L'1') { pluginPassive = 3; return; }
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&TDCH_PluginStart), &module)) { pluginPassive = -2; return; }
+    const auto name = L"Local\\TouchDesignerChinese.Plugin." + std::to_wstring(GetCurrentProcessId());
+    pluginInstance = CreateMutexW(nullptr, FALSE, name.c_str());
+    if (!pluginInstance) { pluginPassive = -2; return; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(pluginInstance); pluginInstance = nullptr; pluginPassive = 4; return; }
+    pluginStatus.version = tdch::protocolVersion;
+    pluginStatus.processId = GetCurrentProcessId();
+    pluginMode = true;
+    const uintptr_t thread = _beginthreadex(nullptr, 0, waitForPluginRuntime, nullptr, 0, nullptr);
+    if (!thread) { BootstrapStatus status; status.fail(L"Plugin startup worker could not be created", ERROR_NOT_ENOUGH_MEMORY); }
+    else CloseHandle(reinterpret_cast<HANDLE>(thread));
+} catch (...) {
+    pluginPassive = -2;
+}
+#endif
+
 extern "C" __declspec(dllexport) DWORD TDCH_UiThread() { return uiThread; }
+extern "C" __declspec(dllexport) DWORD TDCH_SdkThread() { return sdkThread; }
 extern "C" __declspec(dllexport) int TDCH_ControlsReady() { return controlsReady && messageHook; }
 extern "C" __declspec(dllexport) int TDCH_Language() { return chinese; }
 extern "C" __declspec(dllexport) UINT TDCH_Hotkey() { return toggleKey; }
-extern "C" __declspec(dllexport) HWND TDCH_HotkeyDialog() { return GetCurrentThreadId() == uiThread ? hotkeyDialog.window() : nullptr; }
+extern "C" __declspec(dllexport) HWND TDCH_HotkeyDialog() { return hotkeyDialog.window(); }
 extern "C" __declspec(dllexport) HWND TDCH_CommandWindow() { return host; }
 extern "C" __declspec(dllexport) void TDCH_MenuReady(int ready) {
-    if (GetCurrentThreadId() == uiThread) controlsReady = ready != 0;
+    if (controlThread()) controlsReady = ready != 0;
 }
 extern "C" __declspec(dllexport) int TDCH_MenuActivate(int action) { return activateMenu(action); }
 extern "C" __declspec(dllexport) int TDCH_MenuActive() {
-    if (GetCurrentThreadId() != uiThread) return 0;
+    if (!controlThread()) return 0;
     if (!IsWindow(host)) {
-        host = nullptr; hostArea = 0;
-        EnumThreadWindows(uiThread, findHost, 0);
+        if (GetCurrentThreadId() == uiThread) host = detectHost();
+        else if (captionMessage) PostThreadMessageW(uiThread, captionMessage, 0, 0);
     }
     return host && GetForegroundWindow() == host;
 }
 extern "C" __declspec(dllexport) int TDCH_MenuWidth(int action, double points) {
-    if (GetCurrentThreadId() != uiThread) return 0;
+    if (!controlThread()) return 0;
     const UINT dpi = host ? GetDpiForWindow(host) : 96;
     return menuWidth(action, points, dpi);
 }
 extern "C" __declspec(dllexport) void TDCH_MenuLayoutResult(int fits) {
-    if (GetCurrentThreadId() == uiThread) layoutResult = fits != 0;
+    if (controlThread()) layoutResult = fits != 0;
 }
 extern "C" __declspec(dllexport) int TDCH_VerifyControlLayout() {
-    if (GetCurrentThreadId() != uiThread || !controlsReady) return 0;
+    if (!controlThread() || !controlsReady || (sdkThread && GetCurrentThreadId() != sdkThread)) return 0;
     layoutResult = false;
     constexpr char verify[] = "__import__('sys').modules['_touchdesigner_chinese_menu'].report_layout()";
     return TDCH_RunMenuSource(verify) && layoutResult;
 }
 
+extern "C" __declspec(dllexport) int TDCH_SdkInitialize() {
+    const DWORD current = GetCurrentThreadId();
+    if (sdkThread && current != sdkThread) return -1;
+    if (nativeCount) return nativeCount;
+    BootstrapStatus status;
+    if (!status.value || InterlockedCompareExchange(&status.value->state, 0, 0) != 0 || !messageHook) return -1;
+    sdkThread = current;
+    // Startup can expose a splash HWND on a short-lived thread. Select the
+    // real editor only after entering its SDK frame and retarget input there.
+    HWND window = detectHost();
+    if (!window && IsWindow(host)) window = host;
+    const DWORD windowsThread = window ? GetWindowThreadProcessId(window, nullptr) : 0;
+    if (!windowsThread) return 0;
+    if (windowsThread != uiThread) {
+        HHOOK replacement = SetWindowsHookExW(WH_GETMESSAGE, controlMessages, nullptr, windowsThread);
+        if (!replacement) return 0;
+        HHOOK previous = messageHook.exchange(replacement);
+        if (previous) UnhookWindowsHookEx(previous);
+        uiThread = windowsThread;
+    }
+    host = window;
+    std::vector<wchar_t> filename(32768);
+    const DWORD length = GetModuleFileNameW(module, filename.data(), 32768);
+    int count{};
+    if (length && length < 32768) {
+        const auto directory = std::filesystem::path(filename.data()).parent_path();
+        count = TDCH_Initialize((directory / L"translations/dictionary_zh.json").c_str(),
+                               (directory / L"compatibility/native-ui-v1.sig").c_str());
+    }
+    if (!count) {
+        if (TDCH_InitializationPending()) {
+            status.value->error = ERROR_NOT_READY;
+            wcsncpy_s(status.value->message, TDCH_Error(), _TRUNCATE);
+            return 0;
+        }
+        status.fail(TDCH_Error(), ERROR_INVALID_DATA);
+        return -1;
+    }
+    nativeCount = count;
+    TDCH_SetEnabled(chinese);
+    languageSchedule = {};
+    controlledLanguage = chinese;
+    languagePending = false;
+    status.value->slots = static_cast<DWORD>(count);
+    status.value->guiThreadId = uiThread;
+    status.value->error = ERROR_SUCCESS; status.value->message[0] = L'\0';
+    InterlockedExchange(&status.value->state, 1);
+    return count;
+}
+extern "C" __declspec(dllexport) void TDCH_PollControls() {
+    thread_local bool applying{};
+    if (GetCurrentThreadId() != sdkThread || !nativeCount || applying) return;
+    const auto now = GetTickCount64();
+    languagePreference.retry(now);
+    if (!languagePending.exchange(false)) return;
+    const bool value = chinese;
+    // Even bursts that return to the active language need no refresh or write.
+    if ((TDCH_Enabled() != 0) == value) { publishLanguage(value, false); return; }
+    if (!languageSchedule.due(now, languageRequestedAt)) { languagePending = true; return; }
+    struct ApplyScope { bool& value; explicit ApplyScope(bool& flag) : value(flag) { value = true; } ~ApplyScope() { value = false; } } scope(applying);
+    TDCH_SetEnabled(value);
+    languageSchedule.complete(GetTickCount64());
+    publishLanguage(value, true);
+}
+
 extern "C" __declspec(dllexport) LRESULT CALLBACK TDCH_LaunchHook(int code, WPARAM wparam, LPARAM lparam) {
-    if (code >= 0 && wparam == PM_REMOVE && !initialized) {
-        wchar_t token[256]{};
-        const DWORD tokenLength = GetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", token, 256);
-        if (!tokenLength || tokenLength >= 256) return CallNextHookEx(nullptr, code, wparam, lparam);
-        HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, token);
-        if (!mapping) return CallNextHookEx(nullptr, code, wparam, lparam);
-        auto status = static_cast<tdch::LaunchStatus*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(tdch::LaunchStatus)));
-        if (status && status->version == tdch::protocolVersion && status->processId == GetCurrentProcessId() &&
-            status->guiThreadId == GetCurrentThreadId() && status->state == 0) {
-            initialized = true;
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                              reinterpret_cast<LPCWSTR>(&TDCH_LaunchHook), &module);
-            std::vector<wchar_t> filename(32768);
-            const DWORD length = GetModuleFileNameW(module, filename.data(), 32768);
-            int count = 0;
-            if (length && length < 32768) {
-                const auto directory = std::filesystem::path(filename.data()).parent_path();
-                count = TDCH_Initialize((directory / L"translations/dictionary_zh.json").c_str(),
-                                        (directory / L"compatibility/native-ui-v1.sig").c_str());
-            }
-            status->slots = static_cast<DWORD>(count);
-            if (count) {
-                if (!installControls()) {
-                    status->error = GetLastError();
-                    wcscpy_s(status->message, L"Translation ready; menu controls could not be installed");
+    if (code >= 0 && wparam == PM_REMOVE && !initialized && GetTickCount64() >= nextInitializationAttempt) {
+        BootstrapStatus status;
+        if (status.value && status.value->guiThreadId == GetCurrentThreadId() &&
+            InterlockedCompareExchange(&status.value->state, 0, 0) == 0) {
+            if (!module && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    reinterpret_cast<LPCWSTR>(&TDCH_LaunchHook), &module)) {
+                initialized = true;
+                status.fail(L"Callback module lifetime could not be secured", GetLastError());
+            } else if (!installControls()) {
+                initialized = true;
+                status.fail(L"Windows input controls could not be installed", GetLastError());
+            } else if (bootstrapRuntime.resolve()) {
+                initialized = true; // Publish before another thread can run the callback.
+                if (!bootstrapRuntime.enqueue(bootstrapOnInterpreter)) {
+                    initialized = false;
+                    nextInitializationAttempt = GetTickCount64() + 1000;
+                    status.value->error = ERROR_NOT_READY;
+                    wcscpy_s(status.value->message, L"Interpreter callback queue is busy");
                 }
-                InterlockedExchange(&status->state, 1);
             } else {
-                wcsncpy_s(status->message, TDCH_Error(), _TRUNCATE);
-                InterlockedExchange(&status->state, -1);
+                nextInitializationAttempt = GetTickCount64() + 1000;
+                status.value->error = ERROR_NOT_READY;
+                wcscpy_s(status.value->message, L"Host script runtime is unavailable or ambiguous");
             }
         }
-        if (status) UnmapViewOfFile(status);
-        CloseHandle(mapping);
     }
     return CallNextHookEx(nullptr, code, wparam, lparam);
 }

@@ -16,13 +16,13 @@ struct Handle {
     Handle(Handle&& other) noexcept : value(other.value) { other.value = nullptr; }
 };
 inline bool matches(HANDLE process, const std::vector<std::wstring>& paths, bool& match) {
-    wchar_t image[32768]{};
+    std::vector<wchar_t> image(32768);
     DWORD length = 32768;
     match = false;
-    if (!QueryFullProcessImageNameW(process, 0, image, &length))
+    if (!QueryFullProcessImageNameW(process, 0, image.data(), &length))
         return WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
     for (const auto& path : paths)
-        if (_wcsicmp(path.c_str(), image) == 0) match = true;
+        if (_wcsicmp(path.c_str(), image.data()) == 0) match = true;
     return true;
 }
 inline bool collect(const std::vector<std::wstring>& paths, bool terminate,

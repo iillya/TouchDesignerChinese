@@ -27,7 +27,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Launcher resource compilation failed.' }
     & cmd /d /s /c ('"{0}" >nul && cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 /MT "{1}" launcher.res /Fe:TDChineseLauncher.exe /link /SUBSYSTEM:WINDOWS user32.lib shell32.lib ole32.lib' -f $environment, (Join-Path $PSScriptRoot 'native\launcher.cpp'))
     if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
-    & cmd /d /s /c ('"{0}" >nul && cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 /MT /LD "{1}" /Fe:installer-support.dll /link /OPT:REF' -f $environment, (Join-Path $PSScriptRoot 'inno\support.cpp'))
+    & cmd /d /s /c ('"{0}" >nul && rc /nologo /dTDCH_INSTALLER_SUPPORT /fo support-version.res "{1}"' -f $environment, (Join-Path $PSScriptRoot 'native\runtime.rc'))
+    if ($LASTEXITCODE -ne 0) { throw 'Support version resource compilation failed.' }
+    & cmd /d /s /c ('"{0}" >nul && cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 /MT /LD "{1}" support-version.res /Fe:installer-support.dll /link /OPT:REF' -f $environment, (Join-Path $PSScriptRoot 'inno\support.cpp'))
     if ($LASTEXITCODE -ne 0) { throw 'Installer support compilation failed.' }
     if ($Check) {
         & cmd /d /s /c ('"{0}" >nul && cl /nologo /W4 /WX /EHsc /std:c++17 /utf-8 /O2 /MT "{1}" /Fe:InstallerSupportChecks.exe' -f $environment, (Join-Path $PSScriptRoot 'tests\installer_support.cpp'))

@@ -33,6 +33,21 @@ class PROCESS_INFORMATION(C.Structure):
                 ('dwProcessId', W.DWORD), ('dwThreadId', W.DWORD)]
 
 
+class JOB_BASIC_LIMITS(C.Structure):
+    _fields_ = [('processTime', C.c_int64), ('jobTime', C.c_int64), ('flags', W.DWORD),
+                ('minimum', C.c_size_t), ('maximum', C.c_size_t), ('processLimit', W.DWORD),
+                ('affinity', C.c_size_t), ('priority', W.DWORD), ('scheduling', W.DWORD)]
+
+
+class JOB_LIMITS(C.Structure):
+    _fields_ = [('basic', JOB_BASIC_LIMITS), ('io', C.c_uint64 * 6), ('memory', C.c_size_t * 4)]
+
+
+class JOB_ACCOUNTING(C.Structure):
+    _fields_ = [('times', C.c_int64 * 4), ('faults', W.DWORD), ('total', W.DWORD),
+                ('active', W.DWORD), ('terminated', W.DWORD)]
+
+
 def make_project(installation: Path, root: Path, script: Path) -> Path:
     root = root.resolve()
     # Frozen runners live beside external reports. Locate the actual source
@@ -94,9 +109,14 @@ def make_project(installation: Path, root: Path, script: Path) -> Path:
     return project
 
 
-def launch(installation: Path, root: Path, script: Path, timeout: int, launcher: Path | None = None):
+def launch(installation: Path, root: Path, script: Path, timeout: int, launcher: Path | None = None,
+           required_result: Path | None = None, wait_launcher: bool = True):
     if not 1 <= timeout <= 86400:
         raise ValueError('Owned test timeout must be between 1 and 86400 seconds')
+    if required_result is not None:
+        if (root.resolve() not in required_result.resolve().parents or required_result.exists() or
+                required_result.is_symlink()):
+            raise ValueError('Completion report must be a new file inside this fixture')
     project = make_project(installation, root, script)
     kernel = C.WinDLL('kernel32', use_last_error=True)
     user = C.WinDLL('user32', use_last_error=True)
@@ -110,6 +130,13 @@ def launch(installation: Path, root: Path, script: Path, timeout: int, launcher:
     kernel.GetExitCodeProcess.argtypes = [W.HANDLE, C.POINTER(W.DWORD)]
     kernel.TerminateProcess.argtypes = [W.HANDLE, W.UINT]
     kernel.CloseHandle.argtypes = [W.HANDLE]
+    kernel.CreateJobObjectW.argtypes = [C.c_void_p, W.LPCWSTR]
+    kernel.CreateJobObjectW.restype = W.HANDLE
+    kernel.SetInformationJobObject.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD]
+    kernel.QueryInformationJobObject.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.c_void_p]
+    kernel.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    kernel.ResumeThread.argtypes = [W.HANDLE]
+    kernel.ResumeThread.restype = W.DWORD
     desktop_name = 'TDChineseTest_' + uuid.uuid4().hex
     desktop = user.CreateDesktopW(desktop_name, None, None, 0, 0x01ff, None)
     if not desktop:
@@ -124,19 +151,31 @@ def launch(installation: Path, root: Path, script: Path, timeout: int, launcher:
     executable = installation / 'bin/TouchDesigner.exe'
     arguments = [str(executable), str(project)]
     if launcher:
-        arguments = [str(launcher), '--host', str(executable), '--report', str(root / 'launcher.json'),
-                     '--wait', '--', str(project)]
+        arguments = [str(launcher), '--host', str(executable), '--report', str(root / 'launcher.json')]
+        if wait_launcher:
+            arguments.append('--wait')
+        arguments += ['--', str(project)]
         executable = launcher
     command = C.create_unicode_buffer(subprocess.list2cmdline(arguments))
     started = False
+    job = kernel.CreateJobObjectW(None, None)
+    limits = JOB_LIMITS()
+    limits.basic.flags = 0x2000  # KILL_ON_JOB_CLOSE; successors inherit membership.
     try:
-        if not kernel.CreateProcessW(str(executable), command, None, None, False, 0x400,
+        if not job or not kernel.SetInformationJobObject(job, 9, C.byref(limits), C.sizeof(limits)):
+            raise C.WinError(C.get_last_error())
+        if not kernel.CreateProcessW(str(executable), command, None, None, False, 0x404,
                                      block, str(root), C.byref(info), C.byref(process)):
             raise C.WinError(C.get_last_error())
         started = True
+        if not kernel.AssignProcessToJobObject(job, process.hProcess) or kernel.ResumeThread(process.hThread) == 0xffffffff:
+            kernel.TerminateProcess(process.hProcess, 125)
+            kernel.WaitForSingleObject(process.hProcess, 5000)
+            raise RuntimeError('Owned host could not enter its lifetime job')
         (root / 'process.json').write_text(json.dumps(dict(pid=process.dwProcessId,
-            desktop=desktop_name, project=str(project), started=time.time()), indent=2), 'utf-8')
+            desktop=desktop_name, project=str(project), started=time.time(), lifetimeJob=True), indent=2), 'utf-8')
         print(f'Independent test PID {process.dwProcessId}, private desktop {desktop_name}', flush=True)
+        deadline = time.monotonic() + timeout
         outcome = kernel.WaitForSingleObject(process.hProcess, timeout * 1000)
         if outcome == 0x102:
             kernel.TerminateProcess(process.hProcess, 124)
@@ -150,9 +189,30 @@ def launch(installation: Path, root: Path, script: Path, timeout: int, launcher:
         code = W.DWORD()
         if not kernel.GetExitCodeProcess(process.hProcess, C.byref(code)):
             raise C.WinError(C.get_last_error())
+        if code.value == 0 and required_result is not None:
+            while True:
+                accounting = JOB_ACCOUNTING()
+                if not kernel.QueryInformationJobObject(job, 1, C.byref(accounting), C.sizeof(accounting), None):
+                    raise C.WinError(C.get_last_error())
+                if not accounting.active:
+                    if not required_result.is_file():
+                        raise RuntimeError('Host exited without required completion report: ' + str(required_result))
+                    completed = json.loads(required_result.read_text('utf-8'))
+                    if isinstance(completed, dict) and completed.get('passed', True) is not True:
+                        raise RuntimeError('Completion report did not pass')
+                    (root / 'job-completion.json').write_text(json.dumps({
+                        'initialProcessId': process.dwProcessId, 'totalProcesses': accounting.total,
+                        'activeProcesses': accounting.active, 'terminatedProcesses': accounting.terminated,
+                        'requiredResult': required_result.name}, indent=2), 'utf-8')
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Owned successor did not complete; lifetime job will close it')
+                time.sleep(.1)
         print(f'Test exit code: {code.value}', flush=True)
         return code.value
     finally:
+        if job:
+            kernel.CloseHandle(job)  # Includes project.load successors, never user processes.
         if started:
             # Exceptions while writing receipts or waiting must not orphan the
             # process this runner owns. Never discover/terminate by reused PID.

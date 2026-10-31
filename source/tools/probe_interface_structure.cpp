@@ -9,8 +9,9 @@ int wmain(int argc, wchar_t** argv) try {
     if (!module) return 2;
     struct Mapping { HMODULE value; ~Mapping() { FreeLibrary(value); } } mapping{module};
     if (!image.read()) return 3;
-    if (!boundedResource(argv[2], 256 * 1024)) return 4;
-    std::ifstream input{std::filesystem::path(argv[2])};
+    std::string snapshot;
+    if (!readResource(argv[2], 256 * 1024, snapshot)) return 4;
+    std::istringstream input(snapshot);
     std::vector<std::string> definitions;
     for (std::string line; std::getline(input, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();

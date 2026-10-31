@@ -3,7 +3,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <tlhelp32.h>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -13,14 +12,6 @@
 
 namespace {
 constexpr const wchar_t* kLauncher = L"TDChineseLauncher.exe";
-
-struct Handle {
-    HANDLE value;
-    explicit Handle(HANDLE v) : value(v) {}
-    ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
-    Handle(const Handle&) = delete;
-    Handle& operator=(const Handle&) = delete;
-};
 
 bool fail(const wchar_t* text, wchar_t* out, unsigned capacity) {
     if (out && capacity) wcsncpy_s(out, capacity, text, _TRUNCATE);

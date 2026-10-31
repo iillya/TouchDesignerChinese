@@ -36,6 +36,49 @@ def rejects(function, *args):
 
 with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as temporary:
     directory = Path(temporary)
+    # Native menu panels can exist before their definition DAT has its rows.
+    # Simulate only the SDK metadata needed by preflight, never create a panel.
+    class MenuDefinition:
+        def __init__(self, values): self.values = values
+        def __getitem__(self, key): return self.values.get(key)
+    deferred, readiness = [], []
+    bar = object()
+    parent = SimpleNamespace(op=lambda _: None, create=lambda *_: (_ for _ in ()).throw(AssertionError('Unexpected panel creation')))
+    definition = MenuDefinition({})
+    menu = SimpleNamespace(op=lambda _: definition, panelParent=lambda: bar, parent=lambda: parent)
+    sdk = SimpleNamespace(op=lambda path: bar if path.endswith('emptypanel') else menu,
+                          run=lambda callback, **_: deferred.append(callback))
+    namespace = {'__name__': 'tdch_menu_preflight_fixture'}
+    with patch.dict(sys.modules, {'td': sdk}):
+        exec(compile((ROOT / 'source/native/menu_control.py').read_text('utf-8'), 'menu_control.py', 'exec'), namespace)
+    namespace['_native'] = SimpleNamespace(TDCH_MenuReady=lambda value: readiness.append(value), TDCH_MenuWidth=lambda *_: 0)
+    namespace['install']()
+    check(len(deferred) == 1 and not readiness)
+    definition.values[('button4', 1)] = SimpleNamespace(val='Help')
+    namespace['install']()
+    check(len(deferred) == 2 and not readiness)
+    definition.values[('font_size', 1)] = 9.0
+    with patch('pathlib.Path.is_file', return_value=True):
+        namespace['install']()
+    check(readiness == [0] and len(deferred) == 2)
+    definition.values.clear(); namespace['_attempts'] = 119
+    namespace['install']()
+    check(len(deferred) == 2 and namespace['_attempts'] == 120)
+    native = SimpleNamespace(TDCH_MenuWidth=lambda *_: 20, TDCH_MenuReady=lambda *_: None,
+                             TDCH_MenuLayoutResult=lambda *_: None, TDCH_MenuActivate=lambda *_: None,
+                             TDCH_SdkInitialize=lambda: 1, TDCH_PollControls=lambda: None)
+    kernel = SimpleNamespace(GetModuleHandleW=lambda *_: 1)
+    with patch('ctypes.WinDLL', return_value=kernel), patch('ctypes.PyDLL', return_value=native):
+        namespace['attach']()
+    check(len(deferred) == 3 and namespace['_attempts'] == 120 and namespace['_native'] == native)
+    # A pending request still gets its SDK poll when the owned menu was removed
+    # between frames. Readiness is then cleared without touching another node.
+    missing_menu_events = []
+    sdk.op = lambda _: None
+    native.TDCH_PollControls = lambda: missing_menu_events.append('poll')
+    native.TDCH_MenuReady = lambda value: missing_menu_events.append(('ready', value))
+    namespace['update_hover']()
+    check(missing_menu_events == ['poll', ('ready', 0)])
     source = directory / 'dictionary.json'
     def fixture(entries):
         source.write_text(json.dumps({'$schema': 'sp-translation-v1',
@@ -66,6 +109,13 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
     check(dictionary_bytes(json.dumps(document).encode()) == {'File': '文件'})
     document['note'] = [metadata]
     rejects(dictionary_bytes, json.dumps(document).encode())
+    long_number = b'9' * 5000
+    document = b'{"$schema":"sp-translation-v1","language":"zh-CN","translations":{"File":"file"},"note":' + long_number + b'}'
+    check(dictionary_bytes(document) == {'File': 'file'})
+    rejects(dictionary_bytes, b'{"$schema":"sp-translation-v1","language":"zh-CN","translations":{"File":' + long_number + b'}}')
+    # Restore invalid metadata for the packaging rejection fixture below.
+    document = {'$schema': 'sp-translation-v1', 'language': 'zh-CN',
+                'translations': {'File': '文件'}, 'note': [metadata]}
     # Validate the exact staged snapshot before starting the installer compiler.
     # A copied invalid dictionary must never become a hash-correct broken package.
     build = directory / 'invalid-package-build'
@@ -90,10 +140,26 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
         check(not compile_installer.called)
     check(previous_exe.read_bytes() == b'previous complete installer' and
           previous_manifest.read_bytes() == b'previous complete manifest')
+    # A valid dictionary cannot make an old executable a new release. Verify
+    # versions on the frozen staged files, before invoking the compiler.
+    (build / 'translations/dictionary_zh.json').write_text(json.dumps({
+        '$schema': 'sp-translation-v1', 'language': 'zh-CN', 'translations': {'File': '文件'}}), 'utf-8')
+    checked_versions = []
+    expected = tuple(map(int, package['VERSION'].split('.'))) + (0,)
+    def staged_version(path):
+        checked_versions.append(path)
+        return (0, 0, 0, 0) if path.name == 'TDChineseLauncher.exe' else expected
+    with patch.object(sys, 'argv', command), patch('subprocess.run') as compile_installer, \
+            patch.dict(package['main'].__globals__, {'binary_version': staged_version}):
+        rejects(package['main'])
+        check(not compile_installer.called)
+    check(len(checked_versions) == 2 and all(p.parent != build for p in checked_versions))
+    check(previous_exe.read_bytes() == b'previous complete installer' and
+          previous_manifest.read_bytes() == b'previous complete manifest')
     shipped = dictionary(ROOT / 'translations/dictionary_zh.json')
     # Test the reviewed context distinction, not a dictionary size that
     # becomes obsolete whenever legitimate UI omissions are filled.
-    check(shipped['Shuffle'] == '通道重排' and
+    check(shipped['Shuffle'] == '采样重组' and
           shipped['@tdch-builtin-label-v1:Shuffle|Shuffle'] == '摇摆节奏' and
           shipped['@tdch-builtin-label-v1:Clip|Clip'] == '片段')
     check(shipped['Top'] == '上' and shipped['TOP'] == 'TOP' and

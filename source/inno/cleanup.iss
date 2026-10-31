@@ -1,4 +1,4 @@
-{ Delete only installer-owned transaction snapshots and legacy default copies.
+{ Delete only installer-owned transaction snapshots.
   Never recurse through ChineseLauncher or unknown directories. Called after a
   successful install or after uninstall restoration succeeds. }
 procedure DeleteOwnedFile(FileName: String);
@@ -27,11 +27,27 @@ end;
 procedure CleanSnapshot(Directory: String);
 var
   I: Integer;
+  RecordFile, FileName, Expected: String;
 begin
+  RecordFile := Directory + '\snapshot.ini';
+  if GetIniString('Snapshot', 'Owner', '', RecordFile) <> '{#ProductId}' then Exit;
+  { A date-shaped directory is not proof of ownership. Check the complete
+    recorded snapshot before deleting anything; preserve user modifications. }
+  for I := 0 to GetArrayLength(PayloadNames) do begin
+    if I = GetArrayLength(PayloadNames) then FileName := 'install-state.ini'
+    else FileName := PayloadNames[I];
+    if FileExists(Directory + '\' + FileName) then begin
+      Expected := GetIniString('Files', FileName, '', RecordFile);
+      if (Expected = '') or (GetSHA256OfFile(Directory + '\' + FileName) <> Expected) then begin
+        Log('Preserved unowned or modified backup: ' + Directory);
+        Exit;
+      end;
+    end;
+  end;
   for I := 0 to GetArrayLength(PayloadNames) - 1 do
     DeleteOwnedFile(Directory + '\' + PayloadNames[I]);
-  DeleteOwnedFile(Directory + '\translations\ui.tsv');
   DeleteOwnedFile(Directory + '\install-state.ini');
+  DeleteOwnedFile(RecordFile);
   RemoveDir(Directory + '\translations');
   RemoveDir(Directory + '\compatibility');
   RemoveDir(Directory);

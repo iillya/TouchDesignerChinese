@@ -51,10 +51,10 @@ if kind == 'builtin':
         'audiodeviceoutCHOP', 'audiofileinCHOP', 'audiomovieCHOP',
         'audioplayCHOP', 'audiostreaminCHOP')]
     tasks += [('dimensionPOP', 'dim0number', 'Number', '数量'),
-              ('groupSOP', 'usenumber', 'Number', '编号'),
+              ('groupSOP', 'usenumber', 'Number', '按编号'),
               ('tuioinDAT', 'symbol', 'Symbol', '符号'),
               ('mouseinCHOP', 'monitor', 'Monitor', '显示器'),
-              ('timecodeCHOP', 'negativechan', 'Negative', '负时间码'),
+              ('timecodeCHOP', 'negativechan', 'Negative', '负值标志'),
               ('examineDAT', 'key', 'Key', '键'),
               ('examineDAT', 'level', 'Level', '层级'),
               ('tuioinDAT', 'raw', 'Raw', '原始数据')]

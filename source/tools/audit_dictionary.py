@@ -47,7 +47,10 @@ def dictionary_bytes(data: bytes, path: str = '<dictionary>') -> dict[str, str]:
         raise ValueError(f'{path}: non-standard JSON constant {value}')
 
     try:
-        document = json.loads(data.decode('utf-8-sig'), object_pairs_hook=unique_object,
+        # The runtime validates unknown numeric metadata as JSON syntax without
+        # converting integers. Preserve its number type while avoiding Python's
+        # integer digit limit; numeric translations still fail the string check.
+        document = json.loads(data.decode('utf-8-sig'), object_pairs_hook=unique_object, parse_int=lambda _: 0,
                               parse_constant=invalid_constant)
     except RecursionError as error:
         raise ValueError(f'{path}: JSON nesting exceeds the native limit') from error

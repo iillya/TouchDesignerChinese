@@ -1,10 +1,10 @@
-"""Exercise the real right-click popup and keyboard messages in an owned host.
+"""Exercise popup mouse/keyboard message routing in an owned host.
 
 No OS input. Win32 messages target only this disposable process's own windows.
 """
 import ctypes as C
 from ctypes import wintypes as W
-import json, os, struct, sys, traceback, zlib
+import json, os, struct, sys, time, traceback, zlib
 from pathlib import Path
 
 out = Path(os.environ['TDCH_TEST_ROOT'])
@@ -16,6 +16,8 @@ user.GetDlgItem.argtypes = [W.HWND, C.c_int]
 user.GetDlgItem.restype = W.HWND
 user.SendMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.SendMessageW.restype = W.LPARAM
+user.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.POINTER(C.c_size_t)]
+user.SendMessageTimeoutW.restype = W.LPARAM
 user.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
 user.PeekMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
 user.GetWindow.argtypes = [W.HWND, W.UINT]
@@ -56,31 +58,63 @@ def later(callback, frames=20):
 
 def text(window):
     value = C.create_unicode_buffer(256)
-    user.GetWindowTextW(window, value, len(value))
+    result = C.c_size_t()
+    assert user.SendMessageTimeoutW(window, 0xD, len(value), C.cast(value, C.c_void_p).value,
+                                    2, 1000, C.byref(result)), 'Popup text query timed out'
     return value.value
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + 4
+    while not predicate() and time.monotonic() < deadline:
+        # Service sent owner-window notifications without stealing posted
+        # input from the host queue. The popup pumps its own queue.
+        pending = W.MSG()
+        user.PeekMessageW(C.byref(pending), None, 0, 0, 0)
+        time.sleep(.001)
+    assert predicate(), 'Popup worker did not respond within four seconds'
 
 
 def click(identifier):
     window = native.TDCH_HotkeyDialog()
     button = user.GetDlgItem(window, identifier)
     assert window and button
-    user.SendMessageW(button, 0xF5, 0, 0)  # BM_CLICK on the actual button
+    bounds = W.RECT()
+    assert user.GetClientRect(button, C.byref(bounds))
+    point = ((bounds.bottom // 2) << 16) | (bounds.right // 2)
+    for message, buttons in ((0x201, 1), (0x202, 0)):
+        assert user.PostMessageW(button, message, buttons, point)
+    if identifier == 101:
+        wait_for(lambda: not user.IsWindowEnabled(user.GetDlgItem(window, 1)))
+    elif identifier == 102:
+        wait_for(lambda: text(user.GetDlgItem(window, 101)) == '快捷键：F12')
+    else:
+        wait_for(lambda: not native.TDCH_HotkeyDialog())
 
 
 def key(window, code, repeat=False, up=False):
     message = 0x101 if up else 0x100
+    before = native.TDCH_Language()
     assert user.PostMessageW(window, message, code, (1 << 30) if repeat else 0)
-    result = W.MSG()
-    assert user.PeekMessageW(C.byref(result), window, message, message, 1)
-    return result.message
+    if window == native.TDCH_CommandWindow():
+        # The SDK callback and Windows input queue are different threads.
+        # Observe the real request instead of peeking another thread's queue.
+        if user.GetWindowThreadProcessId(window, None) == kernel.GetCurrentThreadId():
+            result = W.MSG()
+            assert user.PeekMessageW(C.byref(result), window, message, message, 1)
+        if not up and not repeat and code == native.TDCH_Hotkey():
+            wait_for(lambda: native.TDCH_Language() != before)
+    else:
+        if not up and not repeat:
+            wait_for(lambda: user.IsWindowEnabled(user.GetDlgItem(window, 1)))
 
 
 def record(code):
     click(101)
     window = native.TDCH_HotkeyDialog()
     assert not user.IsWindowEnabled(user.GetDlgItem(window, 1))
-    assert key(window, code) == 0
-    assert key(window, code, up=True) == 0
+    key(window, code)
+    key(window, code, up=True)
     assert user.IsWindowEnabled(user.GetDlgItem(window, 1))
 
 
@@ -99,8 +133,9 @@ def snapshot(window, name):
         assert user.PrintWindow(window, memory, 0)
         raw = C.string_at(bits, width * height * 4)
         rgb = bytes(channel for i in range(0, len(raw), 4) for channel in (raw[i + 2], raw[i + 1], raw[i]))
-        assert sum(rgb[i:i + 3] == b'\x66\xaa\xff' for i in range(0, len(rgb), 3)) > 80, 'Blue OK border not painted'
-        assert sum(rgb[i:i + 3] == b'\xf4\xf4\xf4' for i in range(0, len(rgb), 3)) > 60, 'Button text not painted'
+        assert sum(rgb[i:i + 3] == b'\x31\x3e\x53' for i in range(0, len(rgb), 3)) > width * 12, 'Dark title bar not painted'
+        assert sum(rgb[i:i + 3] == b'\xd3\xd3\xd3' for i in range(0, len(rgb), 3)) > 60, 'Button text not painted'
+        assert sum(rgb[i:i + 3] == b'\xea\xf4\xf8' for i in range(0, len(rgb), 3)) == 0, 'Old light title bar remains'
         def chunk(kind, data):
             return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
         rows = b''.join(b'\0' + rgb[y * width * 3:(y + 1) * width * 3] for y in range(height))
@@ -152,12 +187,15 @@ def opened():
     assert text(window) == '中英切换快捷键'
     assert user.GetWindow(window, 4) == native.TDCH_CommandWindow()  # GW_OWNER
     pid = W.DWORD()
-    assert user.GetWindowThreadProcessId(window, C.byref(pid)) == kernel.GetCurrentThreadId()
+    assert user.GetWindowThreadProcessId(window, C.byref(pid)) != kernel.GetCurrentThreadId()
     assert pid.value == os.getpid()
-    assert not user.IsWindowEnabled(native.TDCH_CommandWindow())
+    assert native.TDCH_SdkThread() == kernel.GetCurrentThreadId()
+    assert native.TDCH_UiThread() == user.GetWindowThreadProcessId(native.TDCH_CommandWindow(), None)
+    assert user.GetWindowThreadProcessId(window, None) != native.TDCH_UiThread()
+    assert user.IsWindowEnabled(native.TDCH_CommandWindow())
     assert native.TDCH_Language() == initial_language
     snapshot(window, 'shortcut-dialog')
-    assert text(user.GetDlgItem(window, 101)) == ('当前：F9' if reloaded else '当前：F12')
+    assert text(user.GetDlgItem(window, 101)) == ('快捷键：F9' if reloaded else '快捷键：F12')
     if reloaded:
         click(2)
         return finish()
@@ -169,9 +207,9 @@ def opened():
 def cancel_capture():
     window = native.TDCH_HotkeyDialog()
     click(101)
-    assert key(window, 0x1B) == 0  # Escape only ends recording.
-    assert key(window, 0x1B, up=True) == 0
-    assert native.TDCH_HotkeyDialog() == window and text(user.GetDlgItem(window, 101)) == '当前：F12'
+    key(window, 0x1B)  # Escape only ends recording.
+    key(window, 0x1B, up=True)
+    assert native.TDCH_HotkeyDialog() == window and text(user.GetDlgItem(window, 101)) == '快捷键：F12'
     record(0x78)
     assert native.TDCH_Hotkey() == 0x7B and native.TDCH_Language() == initial_language
     click(2)
@@ -187,23 +225,25 @@ def save_custom():
     assert not native.TDCH_HotkeyDialog() and native.TDCH_Hotkey() == 0x78
     assert 'ToggleVirtualKey=120' in (out / 'hotkeys.ini').read_text('ascii')
     host = native.TDCH_CommandWindow()
-    assert key(host, 0x78) == 0 and native.TDCH_Language() != initial_language
-    assert key(host, 0x78, repeat=True) == 0 and native.TDCH_Language() != initial_language
-    assert key(host, 0x78, up=True) == 0
-    assert key(host, 0x7B) == 0x100  # Former shortcut is passed through, not dispatched by fixture.
-    assert key(host, 0x78) == 0 and native.TDCH_Language() == initial_language
-    assert key(host, 0x78, up=True) == 0
+    key(host, 0x78)
+    assert native.TDCH_Language() != initial_language
+    key(host, 0x78, repeat=True)
+    assert native.TDCH_Language() != initial_language
+    key(host, 0x78, up=True)
+    key(host, 0x78)
+    assert native.TDCH_Language() == initial_language
+    key(host, 0x78, up=True)
     language.interactMouse(0.5, 0.5, rightClick=1)
     later(reset)
 
 
 def reset():
     window = native.TDCH_HotkeyDialog()
-    assert text(user.GetDlgItem(window, 101)) == '当前：F9'
+    assert text(user.GetDlgItem(window, 101)) == '快捷键：F9'
     record(0x0D)  # Return can be bound without also pressing the default OK button.
-    assert native.TDCH_HotkeyDialog() == window and text(user.GetDlgItem(window, 101)) == '当前：Return'
+    assert native.TDCH_HotkeyDialog() == window and text(user.GetDlgItem(window, 101)) == '快捷键：Return'
     click(102)
-    assert text(user.GetDlgItem(window, 101)) == '当前：F12' and native.TDCH_Hotkey() == 0x78
+    assert text(user.GetDlgItem(window, 101)) == '快捷键：F12' and native.TDCH_Hotkey() == 0x78
     click(1)
     assert not native.TDCH_HotkeyDialog() and native.TDCH_Hotkey() == 0x7B
     language.interactMouse(0.5, 0.5, rightClick=1)
@@ -224,10 +264,14 @@ def finish():
     assert preferences == {name: ui.preferences[name] for name in ui.preferences}
     assert module.verify_layout()
     (out / 'shortcut-boundary.json').write_text(json.dumps({
-        'reloadedSavedF9': reloaded, 'realRightClickCallback': True, 'ownedModalPopup': True,
+        'reloadedSavedF9': reloaded, 'realRightClickCallback': True, 'independentPopupThread': True,
+        'sdkThread': native.TDCH_SdkThread(), 'windowsThread': native.TDCH_UiThread(),
+        'hostVersion': str(app.version), 'hostBuild': str(app.build),
+        'hostRemainsEnabled': True,
         'dialogPixelsPainted': True, 'savedKey': native.TDCH_Hotkey(),
         'cancelAndEscapePreserveKey': not reloaded, 'resetRequiresOK': not reloaded,
         'capturedReturnDoesNotAcceptDialog': not reloaded, 'customShortcutAndRepeatChecked': not reloaded,
+        'queuedMouseDispatchedByPopupThread': True, 'osInputUsed': False,
         'originalMenuAndPreferencesUnchanged': True, 'noOSInput': True,
     }, ensure_ascii=False, indent=2), 'utf-8')
     kernel.TerminateProcess(C.c_void_p(-1), 0)

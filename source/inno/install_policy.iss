@@ -2,7 +2,6 @@
 var
   InstallWarnings: String;
   AssociationReady: Boolean;
-  LegacyReady: Boolean;
 
 procedure AddInstallWarning(Detail: String);
 begin

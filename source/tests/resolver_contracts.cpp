@@ -13,6 +13,10 @@ bool labelGuarded{};
 Byte lifecyclePath[16]{}, lifecyclePathBacking[0x38]{}, lifecycleTextBacking[0x38]{};
 bool auditWatchLargeAllocations{};
 size_t auditLargeAllocations{}, auditProtectedSetterCalls{};
+size_t auditCaptionDraws{};
+void* auditCaptionSource{};
+std::string auditAssignedText, auditDrawnText;
+Byte auditDisplayBacking[0x38]{};
 }
 
 void* operator new(std::size_t size) {
@@ -27,10 +31,61 @@ int main() try {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     size_t checks{};
     const auto check = [&](bool value) { if (!value) throw std::runtime_error("Resolver check " + std::to_string(checks + 1)); ++checks; };
+    // Deterministically model replacement/growth/shrink between stat and read.
+    for (const auto& bytes : {std::string("abc"), std::string("ab"), std::string("abcd"), std::string(1024 * 1024, 'x')}) {
+        std::istringstream input(bytes);
+        std::string output = "unchanged";
+        const bool accepted = readSnapshot(input, 3, output);
+        check(accepted == (bytes == "abc"));
+        check(output == (accepted ? "abc" : "unchanged"));
+        if (bytes.size() > 3) { input.clear(); check(input.tellg() == 4); }
+    }
+    const auto schemaFile = std::filesystem::temp_directory_path() /
+        (L"TDCH-schema-check-" + std::to_wstring(GetCurrentProcessId()) + L".templates");
+    check(!std::filesystem::exists(schemaFile));
+    struct SchemaFixture {
+        std::filesystem::path path;
+        ~SchemaFixture() { std::error_code error; std::filesystem::remove(path, error); }
+    } schemaFixture{schemaFile};
+    const auto schemaDocument = [](const std::string& schema) {
+        std::string document = "TDCH_FACTORY_UI_V1\n";
+        for (unsigned char c : schema) {
+            document += "0123456789abcdef"[c >> 4]; document += "0123456789abcdef"[c & 15];
+        }
+        return document + '\n';
+    };
+    const auto schemaCheck = [&](const std::string& document, bool expected) {
+        { std::ofstream output(schemaFile, std::ios::binary | std::ios::trunc); output << document; }
+        factorySchemas = {"previous verified schema"};
+        check(TDCHResources::loadFactorySchemas(schemaFile, factorySchemas) == expected);
+        check(expected ? factorySchemas.count("previous verified schema") == 0 :
+                         factorySchemas == std::set<std::string, std::less<>>{"previous verified schema"});
+    };
+    schemaCheck(schemaDocument("1:A0:"), true);
+    schemaCheck(schemaDocument("1:A1:x1:B0:"), true);
+    schemaCheck(schemaDocument("1:B0:1:A0:"), false);
+    schemaCheck(schemaDocument("1:A0:1:A0:"), false);
+    schemaCheck(schemaDocument("0:0:"), false);
+    schemaCheck(schemaDocument("1:A1:\xff"), false);
+    schemaCheck(schemaDocument("1:A2:x"), false);
+    schemaCheck(schemaDocument("1:A"), false);
+    schemaCheck(schemaDocument("1:A0:") + '\n', false);
+    schemaCheck("TDCH_FACTORY_UI_V1\n", false);
+    factorySchemas.clear();
     std::array<Byte, 8192> storage{};
     storage.fill(0xcc);
     image.base = storage.data(); image.size = storage.size();
     image.code = {storage.data() + 256, 3072}; image.rdata = {storage.data() + 4096, 4096};
+    constexpr Byte marker[] = {0x48, 0x89, 0x01};
+    std::memcpy(image.code.begin + image.code.size - sizeof(marker), marker, sizeof(marker));
+    check(codeBytes(image.code.begin, image.code.size - sizeof(marker), marker));
+    check(!codeBytes(image.code.begin, image.code.size - 2, marker));
+    check(!codeBytes(image.code.begin, SIZE_MAX, marker));
+    check(!codeBytes(image.rdata.begin, 0, marker));
+    check(!codeBytes(nullptr, 0, marker));
+    CallPatch shortCall{}; WideCallPatch shortWideCall{};
+    check(!prepareCall(image.code.begin + image.code.size - 1, image.code.begin, shortCall));
+    check(!prepareWideCall(image.code.begin + image.code.size - 1, image.code.begin, 5, shortWideCall));
     auto table = reinterpret_cast<void**>(image.rdata.begin);
     auto fallback = image.code.begin + 1024;
     auto unrelated = image.code.begin + 1152;
@@ -181,6 +236,16 @@ int main() try {
     // no binding. Exercise the exact dispatch used by cached native painting.
     dictionary["Display"] = "显示";
     dictionary["Layout"] = "布局";
+    {
+        TabTextScope userTabs({false, true});
+        check(lookupDisplay("Display").empty());
+        {
+            TabTextScope nestedSystemTabs({false, false});
+            check(lookupDisplay("Display") == "显示");
+        }
+        check(lookupDisplay("Display").empty());
+    }
+    check(lookupDisplay("Display") == "显示" && !protectedTabScope);
     displayCatalogGeneration.fetch_add(1);
     enabled = true; choiceActive = false; tableScope = false; outputDepth = 0;
     bool cascade = false;
@@ -222,6 +287,60 @@ int main() try {
     auditWatchLargeAllocations = false;
     check(auditLargeAllocations == 0);
     check(auditProtectedSetterCalls == 1 && text(userSource.data()) == userText);
+    // English, render output and unbound titles/icons require no text copy.
+    // Verify that the original native argument and its bytes survive intact.
+    originalNodeCaptionString = +[](void*, void*, void* source) { ++auditCaptionDraws; auditCaptionSource = source; };
+    original = +[](void*, void* output) -> void* { return output; };
+    for (int mode = 0; mode < 3; ++mode) {
+        enabled = mode != 1;
+        outputDepth = mode == 2 ? 1u : 0u;
+        nodeCaptionSubject = nodeIconSubject = mode == 0 ? nullptr : reinterpret_cast<Byte*>(1);
+        auditLargeAllocations = 0; auditCaptionDraws = 0;
+        auditWatchLargeAllocations = true;
+        drawNodeCaptionString(nullptr, nullptr, userSource.data());
+        void* icon = translatedNodeIcon(nullptr, userSource.data());
+        auditWatchLargeAllocations = false;
+        check(auditLargeAllocations == 0);
+        check(auditCaptionDraws == 1 && auditCaptionSource == userSource.data() && icon == userSource.data());
+        check(text(userSource.data()) == userText);
+    }
+    outputDepth = 0; nodeCaptionSubject = nodeIconSubject = nullptr;
+    // Exercise the substituted path as well: only native temporaries change.
+    std::array<Byte, 0x600> captionNode{};
+    auto captionTable = reinterpret_cast<void**>(image.rdata.begin + 1024);
+    Byte* locator = image.rdata.begin + 1200;
+    Byte* descriptor = image.rdata.begin + 1280;
+    const uint32_t locatorSignature = 1;
+    const auto locatorRva = static_cast<uint32_t>(locator - image.base);
+    const auto descriptorRva = static_cast<uint32_t>(descriptor - image.base);
+    std::memset(locator, 0, 24);
+    std::memcpy(locator, &locatorSignature, 4);
+    std::memcpy(locator + 12, &descriptorRva, 4);
+    std::memcpy(locator + 20, &locatorRva, 4);
+    std::memcpy(descriptor + 16, ".?AVTOP_Noise@@", sizeof(".?AVTOP_Noise@@"));
+    captionTable[-1] = locator;
+    std::memcpy(captionNode.data(), &captionTable, sizeof(captionTable));
+    constructString = +[](void* out) { std::memset(out, 0, 16); };
+    destroyString = +[](void*) {};
+    assignUtf8 = +[](void* out, const char* chars, int64_t bytes, int64_t) {
+        auditAssignedText.assign(chars, static_cast<size_t>(bytes));
+        const char* data = auditAssignedText.c_str(); const int64_t size = bytes + 1;
+        std::memcpy(auditDisplayBacking + 0x18, &data, sizeof(data));
+        std::memcpy(auditDisplayBacking + 0x30, &size, sizeof(size));
+        auto backing = auditDisplayBacking; std::memcpy(out, &backing, sizeof(backing));
+    };
+    originalNodeCaptionString = +[](void*, void*, void* source) { auditDrawnText = text(source); };
+    backing(userBacking.data(), "noise7");
+    backing(lifecyclePathBacking, "/project1/noise7");
+    nodeCaptionSubject = nodeIconSubject = captionNode.data(); enabled = true;
+    nodeDictionary[".?AVTOP_Noise@@"] = {{"noise", "噪波"}};
+    drawNodeCaptionString(nullptr, nullptr, userSource.data());
+    check(auditDrawnText == "噪波7" && text(userSource.data()) == "noise7");
+    nodeIconDictionary[".?AVTOP_Noise@@"]["noise7"] = "噪波";
+    std::array<Byte, 16> iconOutput = userSource;
+    check(translatedNodeIcon(nullptr, iconOutput.data()) == iconOutput.data());
+    check(text(iconOutput.data()) == "噪波" && text(userSource.data()) == "noise7");
+    nodeCaptionSubject = nodeIconSubject = nullptr;
     std::cout << checks << " resolver contract checks passed; moved slots/fields and ambiguity; synthetic code never executed\n";
     return 0;
 } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

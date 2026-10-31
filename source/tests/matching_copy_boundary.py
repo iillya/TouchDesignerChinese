@@ -71,8 +71,13 @@ cases.extend([
     ('Cascade to Bounds', '在边界内层叠排列'),
 ])
 native.TDCH_VerifyQualifiedCache.argtypes = [C.c_char_p, C.c_char_p, C.c_char_p]
-assert native.TDCH_VerifyQualifiedCache('Volume\tCtrl+v'.encode(), '音量\tCtrl+v'.encode('utf-8'), b'')
-assert native.TDCH_VerifyQualifiedCache('Field\tCtrl+f'.encode(), '字段\tCtrl+f'.encode('utf-8'), b'')
+for word, shortcut in [('Volume', 'Ctrl+v'), ('Field', 'Ctrl+f')]:
+    qualified = document['translations']['@tdch-factory-text-v1:' + word]
+    generic = document['translations'].get(word, '')
+    assert qualified != generic
+    suffix = '\t' + shortcut
+    assert native.TDCH_VerifyQualifiedCache((word + suffix).encode(), (qualified + suffix).encode('utf-8'),
+                                           (generic + suffix if generic else '').encode('utf-8'))
 # Worker calls cannot mutate UI-owned caches or the display language.
 import threading
 native.TDCH_SetEnabled(0)

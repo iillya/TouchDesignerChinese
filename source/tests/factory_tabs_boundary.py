@@ -1,7 +1,8 @@
 """Verify qualified factory tabs, same-word user tabs and actual tab layout.
 
 Run only in a fresh SDK-created project on run_host.py's private desktop.
-The known factory tab Field has no global alias; the user Field must stay raw.
+Factory Field uses its qualified translation; user Field stays raw even when
+the dictionary also contains a global translation for Field.
 """
 import ctypes as C
 import hashlib
@@ -32,6 +33,7 @@ factory.openParameters()
 user = op('/project1').create('baseCOMP', 'same_word_user_tabs')
 page = user.appendCustomPage('Field')
 page.appendStr('Userfield', label='Field')[0].val = 'Field'
+user.appendCustomPage('Display').appendStr('Userdisplay', label='Display')[0].val = 'Display'
 user.currentPage = page
 user.openParameters()
 panel = op('/project1').create('parameterCOMP', 'factory_parameter_reference')
@@ -120,6 +122,8 @@ def chinese():
     assert target and painted, {'fieldTabs': target, 'painted': painted, 'records': text}
     assert any(r['kind'] == 'tab' and r['original'] == r['display'] == 'Field' and
                r['chinese'] and not r['output'] for r in metrics), metrics
+    assert any(r['kind'] == 'tab' and r['original'] == r['display'] == 'Display' and
+               r['chinese'] and not r['output'] for r in metrics), 'User Display page must remain raw'
     assert any(r['scope'] == 'tab-measure' and r['original'] == 'Field' and r['display'] == '字段'
                for r in text), text
     owners = {r['owner'] for r in target}

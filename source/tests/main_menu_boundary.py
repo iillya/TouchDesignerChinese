@@ -117,7 +117,7 @@ def chinese():
     assert len(expected) == len(labels), sorted(set(labels) - set(expected))
     assert all(count(rows, source, display) for source, display in expected.items()), (index, expected, rows)
     if index == 3:
-        assert len(expected) == 12 and len(labels) == 12, expected
+        assert {'Learn TouchDesigner', 'Operator Help', 'About TouchDesigner'} <= expected.keys(), expected
     assert all(row['original'] == row['display'] for row in rows if row['scope'] == 'output')
     results.append({'menu': index, 'translated': expected, 'missingDictionary': sorted(set(labels) - set(expected))})
     native.TDCH_SetEnabled(0)

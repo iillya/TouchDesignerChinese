@@ -13,22 +13,22 @@ import time
 fixture = Path(os.environ['TDCH_TEST_SCRIPT']).with_name('font_layout_boundary.py')
 source = fixture.read_text('utf-8')
 assert source.endswith('later(initialize, 45)\n')
-exec(compile(source.rsplit('later(initialize, 45)', 1)[0], str(fixture), 'exec'), globals())
-
-native.TDCH_CommandWindow.restype = C.c_void_p
 user32 = C.WinDLL('user32', use_last_error=True)
 user32.RegisterWindowMessageW.argtypes = [C.c_wchar_p]
 user32.PostMessageW.argtypes = [C.c_void_p, C.c_uint, C.c_size_t, C.c_ssize_t]
 user32.PeekMessageW.argtypes = [C.POINTER(W.MSG), C.c_void_p, C.c_uint, C.c_uint, C.c_uint]
+user32.GetWindowThreadProcessId.argtypes = [C.c_void_p, C.c_void_p]
+kernel32 = C.WinDLL('kernel32')
+kernel32.GetCurrentThreadId.restype = W.DWORD
+kernel32.GetModuleHandleW.argtypes = [C.c_wchar_p]
+kernel32.GetModuleHandleW.restype = C.c_void_p
 command = user32.RegisterWindowMessageW('TouchDesignerChinese.DisplayLanguage.v1')
 assert command
-original_toggle = native.TDCH_SetEnabled
 attempts = 0
 burst_pairs = int(os.environ.get('TDCH_TEST_LANGUAGE_BURST', '0'))
 assert 0 <= burst_pairs <= 100
 command_seconds = []
 language_changes = 0
-original_verify_metrics = verify_metrics
 
 
 def send_language(value):
@@ -37,12 +37,25 @@ def send_language(value):
     started = time.perf_counter()
     window = native.TDCH_CommandWindow()
     assert window and user32.PostMessageW(window, command, int(bool(value)), 0)
-    # Consume only our registered command on this owning thread. WH_GETMESSAGE
-    # runs the real control handler; unrelated input messages are not touched.
-    # This fences diagnostic phases before the next host frame can render.
-    message = W.MSG()
-    assert user32.PeekMessageW(C.byref(message), window, command, command, 1)
-    assert native.TDCH_Enabled() == native.TDCH_Language() == int(bool(value))
+    # Pump only when this SDK callback owns the target Windows input queue.
+    # Otherwise let its actual owner consume the request independently.
+    # The launcher fixture separately checks natural frame-end polling.
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if user32.GetWindowThreadProcessId(window, None) == kernel32.GetCurrentThreadId():
+            message = W.MSG()
+            while user32.PeekMessageW(C.byref(message), window, command, command, 1):
+                pass
+        native.TDCH_PollControls()
+        if native.TDCH_Enabled() == native.TDCH_Language() == int(bool(value)):
+            break
+        time.sleep(.001)
+    assert native.TDCH_Enabled() == native.TDCH_Language() == int(bool(value)), {
+        'requested': int(bool(value)), 'enabled': native.TDCH_Enabled(),
+        'desired': native.TDCH_Language(), 'sdkThread': native.TDCH_SdkThread(),
+        'windowsThread': user32.GetWindowThreadProcessId(window, None),
+        'currentThread': kernel32.GetCurrentThreadId(),
+    }
     command_seconds.append(time.perf_counter() - started)
     language_changes += previous != int(bool(value))
 
@@ -56,7 +69,7 @@ def control_language(value):
     send_language(value)
 
 
-def verify_metrics():
+def verify_control_metrics():
     original_verify_metrics()
     elapsed = sorted(command_seconds)
     assert elapsed and language_changes >= len(pages) * 2
@@ -71,15 +84,23 @@ def verify_metrics():
 
 
 def wait_for_control():
-    global attempts
+    global attempts, original_verify_metrics
     attempts += 1
-    if not native.TDCH_ControlsReady():
+    handle = kernel32.GetModuleHandleW('TDChinese.dll')
+    attached = C.CDLL('TDChinese.dll', handle=handle) if handle else None
+    if not attached or not attached.TDCH_ControlsReady():
         assert attempts < 100, 'Owned launcher did not install the language control'
-        later(wait_for_control, 20)
+        run(wait_for_control, delayFrames=20)
         return
-    original_toggle(0)
+    # The shared direct-toggle fixture initializes native hooks. Execute it only
+    # after the launcher has selected its real SDK frame, never in project onStart.
+    exec(compile(source.rsplit('later(initialize, 45)', 1)[0], str(fixture), 'exec'), globals())
+    native.TDCH_CommandWindow.restype = C.c_void_p
+    original_verify_metrics = verify_metrics
+    globals()['verify_metrics'] = verify_control_metrics
+    native.TDCH_SetEnabled(0)
     native.TDCH_SetEnabled = control_language
     initialize()
 
 
-later(wait_for_control, 45)
+run(wait_for_control, delayFrames=45)
