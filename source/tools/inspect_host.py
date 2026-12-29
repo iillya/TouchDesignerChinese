@@ -1,5 +1,7 @@
 """Read-only inspection of TouchDesigner PE interfaces; no third-party packages."""
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 
 import argparse
 import bisect
@@ -179,6 +181,9 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--vtables', default=r'^\.\?AV(UI_TextMultiSlugView|UI_InputFieldSlugView|GX_SlugText|GX_SlugFont|TextView)')
     args = parser.parse_args()
+    if args.output:
+        from workspace_hygiene import external_output
+        args.output = external_output(args.output)
     pe = PE(args.image)
     strings = pe.strings(args.strings)
     exports = pe.exports()
@@ -190,6 +195,10 @@ def main():
                   references=pe.rip_references({s['rva'] for s in strings}))
     if args.output:
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        print(json.dumps({'exported_symbol_count': len(exports), 'strings': len(strings),
+                          'vtables': len(result['vtables']), 'references': len(result['references']),
+                          'report': str(args.output)}, ensure_ascii=False))
+        return
     print(json.dumps(dict(exported_symbol_count=len(exports), strings=strings,
                           vtables=result['vtables'], references=result['references']),
                      ensure_ascii=False, indent=2))

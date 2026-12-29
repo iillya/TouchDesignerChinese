@@ -31,6 +31,8 @@ cases = [
     ("The file 'C:/用户/a.toe' cannot be copied to 'D:/Backup/a.toe'.", '无法将文件“C:/用户/a.toe”复制到“D:/Backup/a.toe”。'),
     ("The file 'node1' refers to 'node1'.", '文件“node1”指向“node1”。'),
     ("The file 'node1' refers to 'node2'.", "The file 'node1' refers to 'node2'."),
+    ("The file 'a' cannot be copied to 'b' cannot be copied to 'c'.",
+     "The file 'a' cannot be copied to 'b' cannot be copied to 'c'."),
     ('Parameter Transformatons', '参数变换'),
     ('Undo /project1/noise1', 'Undo /project1/noise1'),
     ('/project1/Parameters...', '/project1/Parameters...'),

@@ -22,6 +22,7 @@ std::string source;
 int initializationCalls{}, initializationResult = 11;
 bool pendingInitialization{};
 int queueCalls{}, queueResult{}, scriptCalls{};
+bool sdkImported{}, sdkResourcesReady{}, menuModulePublished{};
 int (__cdecl* queuedCallback)(void*){};
 std::atomic<DWORD> languageThread{};
 std::unordered_map<HGDIOBJ, const char*> ownedGdi;
@@ -51,9 +52,22 @@ BOOL WINAPI fakeTrackMouseEvent(LPTRACKMOUSEEVENT request) {
     if (request && request->dwFlags == TME_LEAVE && request->hwndTrack) ++audit::leaveRequests;
     return TRUE; // Hidden fixtures have no physical pointer; inject the matching leave below.
 }
+FARPROC WINAPI fakeGetProcAddress(HMODULE module, LPCSTR name) {
+    if (std::string_view(name) == "PyImport_GetModuleDict")
+        return reinterpret_cast<FARPROC>(+[]() -> void* { return &audit::sdkImported; });
+    if (std::string_view(name) == "PyDict_GetItemString")
+        return reinterpret_cast<FARPROC>(+[](void*, const char* key) -> void* {
+            const std::string_view name(key);
+            if (name == "td" && audit::sdkImported) return &audit::sdkImported;
+            if (name == "_touchdesigner_chinese_menu" && audit::menuModulePublished) return &audit::menuModulePublished;
+            return nullptr;
+        });
+    return GetProcAddress(module, name);
+}
 #define ShellExecuteW fakeShellExecuteW
 #define GetKeyState fakeGetKeyState
 #define TrackMouseEvent fakeTrackMouseEvent
+#define GetProcAddress fakeGetProcAddress
 #define CreateFontW(...) trackGdi(CreateFontW(__VA_ARGS__), "font")
 #define CreateSolidBrush(...) trackGdi(CreateSolidBrush(__VA_ARGS__), "brush")
 #define DeleteObject trackedDeleteObject
@@ -61,6 +75,7 @@ BOOL WINAPI fakeTrackMouseEvent(LPTRACKMOUSEEVENT request) {
 #undef ShellExecuteW
 #undef GetKeyState
 #undef TrackMouseEvent
+#undef GetProcAddress
 #undef CreateFontW
 #undef CreateSolidBrush
 #undef DeleteObject
@@ -156,6 +171,9 @@ int main(int argc, char**) {
     check(keyboard(window, WM_SYSKEYUP, VK_F9) == WM_NULL, "matched key release consumed even after modifiers change");
     check(keyboard(window, WM_KEYDOWN, VK_F9) == WM_KEYDOWN && !chinese, "combination passes through");
     audit::modified = false;
+    check(keyboard(window, WM_KEYDOWN, VK_F9, 1LL << 30) == WM_KEYDOWN &&
+          keyboard(window, WM_KEYUP, VK_F9) == WM_KEYUP && !chinese,
+          "modifier release during host shortcut preserves repeat and release");
     // Install the real hook. Popup input belongs to a separate message queue;
     // the host must remain enabled and continue retrieving its own messages.
     messageHook = SetWindowsHookExW(WH_GETMESSAGE, controlMessages, nullptr, uiThread);
@@ -338,23 +356,43 @@ int main(int argc, char**) {
     *status = {};
     status->version = tdch::protocolVersion; status->processId = GetCurrentProcessId(); status->guiThreadId = GetCurrentThreadId();
     SetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", token.c_str());
+    check(tdch::StarterStatus{}.value != nullptr, "starter accepts its current PID");
+    ++status->processId;
+    check(tdch::StarterStatus{}.value == nullptr, "starter rejects inherited token from another PID");
+    status->processId = GetCurrentProcessId();
+    ++status->version;
+    check(tdch::StarterStatus{}.value == nullptr, "starter rejects a mismatched protocol");
+    status->version = tdch::protocolVersion;
     SetEnvironmentVariableW(L"TDCH_TEST_ROOT", fixture.c_str());
     bootstrapRuntime = {module, +[]() { return 1; }, +[]() { return 0; }, +[](int) {},
-        +[](const char* source) { ++audit::scriptCalls; audit::source = source; return 0; },
+        +[](const char* source) {
+            ++audit::scriptCalls; audit::source = source;
+            audit::menuModulePublished = audit::sdkResourcesReady;
+            return 0;
+        },
         +[](tdch::ScriptRuntime::Callback callback, void*) { ++audit::queueCalls; audit::queuedCallback = callback; return audit::queueResult; }};
     MSG bootstrapMessage{}; bootstrapMessage.message = WM_NULL;
-    initialized = false; nextInitializationAttempt = 0; nativeCount = 0;
+    bootstrapQueued = false; nextInitializationAttempt = 0; nativeCount = 0;
     audit::initializationResult = 0; audit::pendingInitialization = true; audit::queueResult = -1;
     TDCH_LaunchHook(0, PM_REMOVE, reinterpret_cast<LPARAM>(&bootstrapMessage));
-    check(status->state == 0 && !initialized && audit::initializationCalls == 0 && audit::queueCalls == 1,
+    check(status->state == 0 && !bootstrapQueued && audit::initializationCalls == 0 && audit::queueCalls == 1,
           "full interpreter queue leaves GUI bootstrap pending without SDK calls");
     TDCH_LaunchHook(0, PM_REMOVE, reinterpret_cast<LPARAM>(&bootstrapMessage));
     check(audit::queueCalls == 1, "early GUI heartbeats do not repeat queue attempts");
     nextInitializationAttempt = 0; audit::queueResult = 0;
     TDCH_LaunchHook(0, PM_REMOVE, reinterpret_cast<LPARAM>(&bootstrapMessage));
-    check(initialized && audit::queueCalls == 2 && audit::scriptCalls == 0 && audit::initializationCalls == 0,
+    check(bootstrapQueued && audit::queueCalls == 2 && audit::scriptCalls == 0 && audit::initializationCalls == 0,
           "GUI only queues bootstrap and never executes Python or native SDK work");
-    check(audit::queuedCallback && audit::queuedCallback(nullptr) == 0 && audit::scriptCalls == 1,
+    check(audit::queuedCallback && audit::queuedCallback(nullptr) == 0 && !bootstrapQueued &&
+          status->state == 0 && audit::scriptCalls == 0, "a project starting before td import can retry");
+    audit::sdkImported = true; nextInitializationAttempt = 0;
+    TDCH_LaunchHook(0, PM_REMOVE, reinterpret_cast<LPARAM>(&bootstrapMessage));
+    check(bootstrapQueued && audit::queueCalls == 3, "GUI requeues after the SDK becomes available");
+    check(audit::queuedCallback && audit::queuedCallback(nullptr) == 0 && audit::scriptCalls == 1 &&
+          !bootstrapQueued && status->state == 0, "imported SDK without TDResources can retry");
+    audit::sdkResourcesReady = true; nextInitializationAttempt = 0;
+    TDCH_LaunchHook(0, PM_REMOVE, reinterpret_cast<LPARAM>(&bootstrapMessage));
+    check(audit::queuedCallback && audit::queuedCallback(nullptr) == 0 && audit::scriptCalls == 2 && bootstrapQueued,
           "interpreter callback schedules private SDK module");
     check(TDCH_SdkInitialize() == 0 && status->state == 0 && audit::initializationCalls == 1,
           "SDK readiness can defer without installing native callbacks early");
@@ -417,6 +455,15 @@ int main(int argc, char**) {
     check(audit::languageCalls == beforeExternalRequest, "matching an externally selected language skips native refresh");
     check(controlledLanguage == chinese, "externally selected language still updates the persisted control state");
     wait([&] { return !languagePreference.pending(); }, "background preference writes finish before fixture cleanup");
+    // The worker stops after scheduling Python, but the SDK frame may still
+    // be waiting for its editor. Use the same wall-clock deadline for it.
+    pluginMode = true;
+    pluginDeadline = GetTickCount64();
+    nativeCount = 0;
+    messageHook = SetWindowsHookExW(WH_GETMESSAGE, controlMessages, nullptr, GetCurrentThreadId());
+    check(messageHook && TDCH_SdkInitialize() == -1 && pluginStatus.state == -1 &&
+          pluginStatus.error == ERROR_TIMEOUT, "scheduled plugin initialization stops after the startup deadline");
+    UnhookWindowsHookEx(messageHook); messageHook = nullptr;
     SetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", nullptr); SetEnvironmentVariableW(L"TDCH_TEST_ROOT", nullptr);
     UnmapViewOfFile(status); CloseHandle(mapping);
     DestroyWindow(window);

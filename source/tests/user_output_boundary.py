@@ -7,7 +7,8 @@ from pathlib import Path
 
 out = Path(os.environ['TDCH_TEST_ROOT'])
 repository = Path(os.environ['TDCH_TEST_SCRIPT']).resolve().parents[2]
-native = ctypes.CDLL(str(out.parent / 'TDChinese.dll'))
+resources = Path(os.environ.get('TDCH_TEST_RESOURCE_ROOT', str(out.parent)))
+native = ctypes.CDLL(str(resources / 'TDChinese.dll'))
 native.TDCH_Initialize.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
 native.TDCH_Error.restype = ctypes.c_wchar_p
 native.TDCH_WriteStacks.argtypes = [ctypes.c_wchar_p]

@@ -5,6 +5,8 @@ Results are candidates for review, not evidence that every menu has been painted
 Only output outside the source repository is allowed.
 """
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 
 import argparse
 import hashlib

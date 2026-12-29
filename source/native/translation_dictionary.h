@@ -12,10 +12,9 @@ class JsonReader {
 public:
     explicit JsonReader(const std::wstring& source) : source_(source) {}
 
-    bool ReadTranslations(WideMap& output,
-                          std::wstring& error) {
+    bool ReadTranslations(WideMap& output) {
         SkipWhitespace();
-        if (!Consume(L'{')) return Fail(L"词库根节点必须是对象", error);
+        if (!Consume(L'{')) return false;
         std::unordered_set<std::wstring> fields;
         bool schema = false, language = false;
         SkipWhitespace();
@@ -23,34 +22,31 @@ public:
             while (true) {
                 SkipWhitespace();
                 std::wstring key;
-                if (!ReadString(key) || !fields.insert(key).second) return Fail(L"无法读取词库字段名", error);
+                if (!ReadString(key) || !fields.insert(key).second) return false;
                 SkipWhitespace();
-                if (!Consume(L':')) return Fail(L"词库字段缺少冒号", error);
+                if (!Consume(L':')) return false;
                 SkipWhitespace();
                 if (key == L"$schema" || key == L"schema") {
                     std::wstring value;
-                    if (schema || !ReadString(value) || value != L"sp-translation-v1") return Fail(L"词库格式必须是 sp-translation-v1", error);
+                    if (schema || !ReadString(value) || value != L"sp-translation-v1") return false;
                     schema = true;
                 } else if (key == L"language") {
                     std::wstring value;
-                    if (!ReadString(value) || value != L"zh-CN") return Fail(L"词库语言必须是 zh-CN", error);
+                    if (!ReadString(value) || value != L"zh-CN") return false;
                     language = true;
                 } else if (key == L"translations") {
-                    if (!ReadStringMap(output)) return Fail(L"translations 必须是字符串映射", error);
+                    if (!ReadStringMap(output)) return false;
                 } else if (!SkipValue()) {
-                    return Fail(L"词库包含无法解析的字段", error);
+                    return false;
                 }
                 SkipWhitespace();
                 if (position_ < source_.size() && source_[position_] == L'}') break;
-                if (!Consume(L',')) return Fail(L"词库字段之间缺少逗号", error);
+                if (!Consume(L',')) return false;
             }
         }
-        if (!Consume(L'}')) return Fail(L"词库对象未结束", error);
+        if (!Consume(L'}')) return false;
         SkipWhitespace();
-        if (position_ != source_.size()) return Fail(L"词库根节点后包含多余数据", error);
-        if (!schema || !language) return Fail(L"词库缺少格式或语言标识", error);
-        if (output.empty()) return Fail(L"词库没有有效翻译", error);
-        return true;
+        return position_ == source_.size() && schema && language && !output.empty();
     }
 
 private:
@@ -168,11 +164,6 @@ private:
         }
         return true;
     }
-    bool Fail(const wchar_t* message, std::wstring& error) {
-        error = std::wstring(message) + L"，位置 " + std::to_wstring(position_);
-        return false;
-    }
-
     const std::wstring& source_;
     size_t position_{};
 };
@@ -189,8 +180,7 @@ bool Parse(const std::string& input, Map& output) {
     std::wstring text(static_cast<size_t>(count), L'\0');
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, size, text.data(), count) != count) return false;
     WideMap parsed;
-    std::wstring error;
-    if (!JsonReader(text).ReadTranslations(parsed, error)) return false;
+    if (!JsonReader(text).ReadTranslations(parsed)) return false;
     Map next;
     auto utf8 = [](const std::wstring& value) {
         const int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(),

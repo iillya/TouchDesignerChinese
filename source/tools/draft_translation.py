@@ -5,6 +5,8 @@ drafts must stay outside this repository. The shipped display patch does not
 depend on this tool, a model, Python packages, or a translation service.
 """
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import hashlib
 import json

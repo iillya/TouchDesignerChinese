@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,13 +65,13 @@ void report(const std::filesystem::path& path, const std::wstring& hostPath, con
 std::vector<wchar_t> environment(const std::wstring& token) {
     std::vector<wchar_t> result;
     std::vector<std::wstring> entries;
-    wchar_t* inherited = GetEnvironmentStringsW();
+    const std::unique_ptr<wchar_t, decltype(&FreeEnvironmentStringsW)> inherited(
+        GetEnvironmentStringsW(), FreeEnvironmentStringsW);
     if (!inherited) return result;
-    for (auto item = inherited; *item; item += wcslen(item) + 1) {
+    for (auto item = inherited.get(); *item; item += wcslen(item) + 1) {
         if (_wcsnicmp(item, L"TDCH_LAUNCH_TOKEN=", wcslen(L"TDCH_LAUNCH_TOKEN=")) != 0)
             entries.emplace_back(item);
     }
-    FreeEnvironmentStringsW(inherited);
     const auto value = L"TDCH_LAUNCH_TOKEN=" + token;
     entries.push_back(value);
     std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
@@ -95,57 +96,67 @@ bool hostIsX64(const std::filesystem::path& path) {
         file.SizeOfOptionalHeader >= sizeof(IMAGE_OPTIONAL_HEADER64) && optionalMagic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
         std::filesystem::is_regular_file(path.parent_path() / L"libTD.dll");
 }
-HWND targetWindow{};
-DWORD targetThread{};
-BOOL CALLBACK findWindow(HWND window, LPARAM processId) {
+struct WindowTarget {
+    DWORD process{};
+    HWND window{};
+    DWORD thread{};
+    int64_t area{};
+};
+BOOL CALLBACK findWindow(HWND window, LPARAM value) {
+    auto& result = *reinterpret_cast<WindowTarget*>(value);
     DWORD owner{};
     const DWORD thread = GetWindowThreadProcessId(window, &owner);
-    if (!thread || owner != static_cast<DWORD>(processId)) return TRUE;
+    if (!thread || owner != result.process) return TRUE;
     wchar_t classname[128]{};
     GetClassNameW(window, classname, 128);
     if (IsWindowVisible(window) && GetWindow(window, GW_OWNER) == nullptr &&
+        (GetWindowLongPtrW(window, GWL_STYLE) & WS_SYSMENU) &&
         std::wstring_view(classname).find(L"Touch") != std::wstring_view::npos) {
         RECT bounds{};
         if (GetClientRect(window, &bounds) && bounds.right > 300 && bounds.bottom > 200) {
-            targetWindow = window; targetThread = thread; return FALSE;
+            const int64_t area = static_cast<int64_t>(bounds.right) * bounds.bottom;
+            if (area > result.area) result = {owner, window, thread, area};
         }
     }
     return TRUE;
 }
-bool guiReady(const PROCESS_INFORMATION& process) {
+WindowTarget guiReady(const PROCESS_INFORMATION& process) {
     const ULONGLONG end = GetTickCount64() + 90000;
     while (GetTickCount64() < end && WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT) {
         WaitForInputIdle(process.hProcess, 250);
-        targetWindow = nullptr; targetThread = 0;
         // Some hosts create the GUI on a secondary thread. Restrict the scan
-        // to our child PID, then attach to the thread that owns its real HWND.
-        EnumWindows(findWindow, static_cast<LPARAM>(process.dwProcessId));
-        if (targetWindow) return true;
+        // to our child PID and prefer the editor to transient startup windows.
+        WindowTarget target{process.dwProcessId};
+        EnumWindows(findWindow, reinterpret_cast<LPARAM>(&target));
+        if (target.window) return target;
         Sleep(100);
     }
-    return false;
+    return {};
 }
 }
 
 int launch() {
     int argc;
-    auto argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (!argv) return 1;
-    const auto package = std::filesystem::path(modulePath()).parent_path();
+    const std::unique_ptr<LPWSTR, decltype(&LocalFree)> arguments(
+        CommandLineToArgvW(GetCommandLineW(), &argc), LocalFree);
+    if (!arguments) return 1;
+    const auto argv = arguments.get();
+    const auto path = modulePath();
+    if (path.empty()) return 2;
+    const auto package = std::filesystem::path(path).parent_path();
     std::filesystem::path hostPath, reportPath;
     bool wait = false;
     std::vector<std::wstring> hostArguments;
     for (int i = 1; i < argc; ++i) {
         const std::wstring option = argv[i];
         if (option == L"--host" || option == L"--report") {
-            if (i + 1 == argc) { LocalFree(argv); return 1; }
+            if (i + 1 == argc) return 1;
             (option == L"--host" ? hostPath : reportPath) = argv[++i];
         }
         else if (option == L"--wait") wait = true;
         else if (option == L"--") { while (++i < argc) hostArguments.emplace_back(argv[i]); break; }
         else hostArguments.push_back(option);
     }
-    LocalFree(argv);
     if (hostPath.empty()) {
         std::vector<wchar_t> configured(32768);
         GetPrivateProfileStringW(L"Host", L"Executable", L"", configured.data(), 32768, (package / L"settings.ini").c_str());
@@ -196,7 +207,7 @@ int launch() {
         }
     }
     if (env.empty() || !CreateProcessW(hostPath.c_str(), command.data(), nullptr, nullptr, FALSE,
-            CREATE_UNICODE_ENVIRONMENT | (wait ? CREATE_SUSPENDED : 0), env.data(), hostPath.parent_path().c_str(), &startup, &process)) {
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, env.data(), hostPath.parent_path().c_str(), &startup, &process)) {
         status->state = -1; status->error = GetLastError();
         wcscpy_s(status->message, L"TouchDesigner could not be started");
         report(reportPath, hostPath.wstring(), *status);
@@ -208,41 +219,64 @@ int launch() {
     // detach and leave TouchDesigner running after this starter exits.
     status->processId = process.dwProcessId;
     status->guiThreadId = process.dwThreadId;
-    if (wait && (!AssignProcessToJobObject(job.value, child.value) || ResumeThread(thread.value) == static_cast<DWORD>(-1))) {
+    // Publish the launch identity before any startup code or plugin can read it.
+    if ((wait && !AssignProcessToJobObject(job.value, child.value)) ||
+        ResumeThread(thread.value) == static_cast<DWORD>(-1)) {
         status->error = GetLastError();
         status->state = -1;
-        wcscpy_s(status->message, L"Owned test process could not enter its lifetime job");
+        wcscpy_s(status->message, L"TouchDesigner startup could not be resumed");
         TerminateProcess(child.value, 4);
         WaitForSingleObject(child.value, 5000);
         report(reportPath, hostPath.wstring(), *status);
         UnmapViewOfFile(status);
         return 4;
     }
-    HMODULE library = nullptr;
-    HHOOK hook = nullptr;
-    if (guiReady(process)) {
-        status->guiThreadId = targetThread;
-        library = LoadLibraryExW((package / L"TDChinese.dll").c_str(), nullptr,
-                                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto callback = library ? reinterpret_cast<HOOKPROC>(GetProcAddress(library, "TDCH_LaunchHook")) : nullptr;
-        if (callback) hook = SetWindowsHookExW(WH_GETMESSAGE, callback, library, targetThread);
-        if (hook) {
-            const ULONGLONG deadline = GetTickCount64() + 30000;
-            while (InterlockedCompareExchange(&status->state, 0, 0) == 0 && GetTickCount64() < deadline &&
-                   WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
-                PostMessageW(targetWindow, WM_NULL, 0, 0);
-                Sleep(50);
+    const WindowTarget target = guiReady(process);
+    DWORD failureCode = ERROR_TIMEOUT;
+    const wchar_t* failure = L"Timed out waiting for the TouchDesigner editor window";
+    if (target.window) {
+        status->guiThreadId = target.thread;
+        const HMODULE library = LoadLibraryExW((package / L"TDChinese.dll").c_str(), nullptr,
+                                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!library) {
+            failureCode = GetLastError();
+            failure = L"Shared localization core could not be loaded";
+        } else {
+            const auto callback = reinterpret_cast<HOOKPROC>(GetProcAddress(library, "TDCH_LaunchHook"));
+            const HHOOK hook = callback ? SetWindowsHookExW(WH_GETMESSAGE, callback, library, target.thread) : nullptr;
+            if (!hook) {
+                failureCode = GetLastError();
+                failure = callback ? L"Could not attach to the TouchDesigner editor thread" :
+                                     L"Shared localization core does not export the launcher entry";
+            } else {
+                const ULONGLONG deadline = GetTickCount64() + 30000;
+                while (InterlockedCompareExchange(&status->state, 0, 0) == 0 && GetTickCount64() < deadline &&
+                       WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
+                    DWORD owner{};
+                    if (GetWindowThreadProcessId(target.window, &owner) == target.thread && owner == target.process)
+                        PostMessageW(target.window, WM_NULL, 0, 0);
+                    Sleep(50);
+                }
+                failure = L"Timed out waiting for the TouchDesigner SDK";
+                UnhookWindowsHookEx(hook);
             }
+            FreeLibrary(library);
         }
     }
-    if (hook) UnhookWindowsHookEx(hook);
-    if (library) FreeLibrary(library);
-    if (InterlockedCompareExchange(&status->state, 0, 0) == 0) {
-        status->state = -1; status->error = GetLastError();
-        wcscpy_s(status->message, L"Display attachment was unavailable; original English UI retained");
+    const LONG before = InterlockedCompareExchange(&status->state, -1, 0);
+    const bool ready = before == 1;
+    if (!before) {
+        tdch::LaunchStatus unavailable{};
+        unavailable.processId = process.dwProcessId;
+        unavailable.guiThreadId = target.thread ? target.thread : process.dwThreadId;
+        unavailable.state = -1;
+        const bool hostExited = WaitForSingleObject(child.value, 0) == WAIT_OBJECT_0;
+        unavailable.error = hostExited ? ERROR_PROCESS_ABORTED : failureCode;
+        wcscpy_s(unavailable.message, hostExited ? L"TouchDesigner exited before localization was ready" : failure);
+        report(reportPath, hostPath.wstring(), unavailable);
+    } else {
+        report(reportPath, hostPath.wstring(), *status);
     }
-    const bool ready = status->state == 1;
-    report(reportPath, hostPath.wstring(), *status);
     UnmapViewOfFile(status);
     // Failure to localize never terminates or relaunches the original program.
     if (wait) {

@@ -14,6 +14,7 @@ struct Window {
     std::wstring name;
     LONG width, height;
     bool readable = true;
+    bool systemMenu = true;
 };
 std::vector<Window> windows;
 ULONGLONG ticks{};
@@ -21,6 +22,7 @@ Window& get(HWND window) { return windows.at(reinterpret_cast<size_t>(window) - 
 DWORD WINAPI thread(HWND window, LPDWORD pid) { auto& w = get(window); if (pid) *pid = w.pid; return w.thread; }
 BOOL WINAPI visible(HWND window) { return get(window).visible; }
 HWND WINAPI owner(HWND window, UINT) { return get(window).owned ? reinterpret_cast<HWND>(100) : nullptr; }
+LONG_PTR WINAPI style(HWND window, int index) { return index == GWL_STYLE && get(window).systemMenu ? WS_SYSMENU : 0; }
 int WINAPI name(HWND window, LPWSTR value, int size) {
     wcsncpy_s(value, static_cast<size_t>(size), get(window).name.c_str(), _TRUNCATE);
     return static_cast<int>(wcslen(value));
@@ -41,6 +43,7 @@ void WINAPI sleep(DWORD) {}
 #define GetWindowThreadProcessId fixture::thread
 #define IsWindowVisible fixture::visible
 #define GetWindow fixture::owner
+#define GetWindowLongPtrW fixture::style
 #define GetClassNameW fixture::name
 #define GetClientRect fixture::rect
 #define EnumWindows fixture::enumerate
@@ -60,14 +63,19 @@ int main() {
         {111, 444, true, false, L"Unrelated", 900, 600},
         {111, 444, true, false, L"TouchDesigner", 300, 200},
         {111, 444, true, false, L"TouchDesigner", 900, 600, false},
-        {111, 444, true, false, L"TouchDesigner", 900, 600}
+        {111, 444, true, false, L"TouchDesigner", 900, 600},
+        {111, 555, true, false, L"TouchDesignerSplash", 1200, 900, true, false}
     };
-    check(guiReady(child));
-    check(targetWindow == reinterpret_cast<HWND>(7) && targetThread == 444 && targetThread != child.dwThreadId);
-    fixture::windows.pop_back(); fixture::ticks = 0;
-    check(!guiReady(child) && !targetWindow && !targetThread);
-    fixture::windows.push_back({111, 222, true, false, L"TouchDesigner", 900, 600}); fixture::ticks = 0;
-    check(guiReady(child) && targetThread == child.dwThreadId);
+    const auto editor = guiReady(child);
+    check(editor.window != nullptr);
+    check(editor.window == reinterpret_cast<HWND>(7) && editor.thread == 444 && editor.thread != child.dwThreadId);
+    fixture::windows[6].visible = false;
+    fixture::ticks = 0;
+    check(!guiReady(child).window);
+    fixture::windows[6].visible = true;
+    fixture::windows.push_back({111, 222, true, false, L"TouchDesigner", 1100, 700});
+    fixture::ticks = 0;
+    check(guiReady(child).thread == child.dwThreadId);
     // Preserve standard Windows quoting: paths with spaces, quotes and a
     // terminal backslash must round-trip as the exact original argument.
     for (const auto& value : {L"", L"a b", L"a\\", L"a\\\"b", L"中文 工程.toe"}) {

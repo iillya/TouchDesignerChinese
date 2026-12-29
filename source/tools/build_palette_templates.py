@@ -3,6 +3,8 @@
 The runtime compares every tuple's original name and label. A component name
 alone never grants permission to translate user-defined menu choices.
 """
+import sys
+sys.dont_write_bytecode = True
 import argparse
 import json
 from pathlib import Path

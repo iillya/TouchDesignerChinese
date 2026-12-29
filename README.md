@@ -1,11 +1,19 @@
 # TouchDesignerChinese
 
-TouchDesigner 简体中文显示补丁，当前交付 **1.0.2**。本轮仅维护安装版，适配 Windows x64 **TouchDesigner 2025.33230**；插件版暂不更新。
+[下载正式版 v1.0.6](https://github.com/iillya/TouchDesignerChinese/releases/tag/v1.0.6)
+
+安装前请保存工程。软件运行时，只要补丁文件可安全写入就能继续安装，重启软件后生效。仅在文件确实被占用且确认对应进程时，安装器才会询问是否强制关闭。工程关联失败时可用中文快捷方式启动。
+
+TouchDesigner 简体中文显示补丁，当前正式版本 **1.0.6**，适用于 Windows x64 **TouchDesigner 2025.32460 / 2025.33230**。安装版和插件版共用一份核心，均包含参数面板宽度修复。
 
 两种交付：
 
-- 安装版：`dist/TouchDesignerChineseInstaller1.0.2.exe`，安装后通过「TouchDesigner 中文版」启动，或使用已配置的 `.toe` 工程关联。已安装的插件会让位给启动器，避免重复接入。
-- 插件版：`dist/TouchDesignerChinesePlugin.zip` 保留原包，本轮未适配或验证新版。其原有安装与兼容说明见 [PLUGIN.md](PLUGIN.md)。
+安装步骤见 [安装说明.txt](source/install-guide.txt)。
+
+- 安装版：`dist/TouchDesignerChineseInstaller1.0.6.exe`，安装后通过「TouchDesigner 中文版」启动，或使用已配置的 `.toe` 工程关联。已安装的插件会让位给启动器，避免重复接入。
+- 插件版：`dist/TouchDesignerChinesePlugin1.0.6.zip`，版本 1.0.6，包含代码审查及参数面板宽度修复；版本与文件哈希见 `dist/plugin-build1.0.6.json`。薄适配器 `TDChinesePlugin.dll` 通过官方 Custom DAT 扫描入口加载同目录的 `TDChinese.dll`，无需在工程中创建节点。使用方式见 [PLUGIN.md](PLUGIN.md)。交付文件名自动使用统一版本号。
+
+由同一构建生成的两种包装共用同一个 `TDChinese.dll` 二进制及三份词库／接口／组件资源。插件适配器只负责官方入口、核心 ABI／版本检查及可选状态 DAT，不包含翻译或 Hook 实现。启动器负责启动接入；控制、语言／快捷键配置、字体、测量、匹配、输出保护及兼容解析都在共享核心中维护。`build.ps1 -Plugin` 一次构建输出核心、启动器和适配器；安装器和插件打包从同一构建目录读取载荷，`sharedCore` 清单逐文件记录哈希。安装版与插件版 1.0.6 从同一次构建打包，版本和共享载荷分别记录在 `dist/installer-build1.0.6.json` 与 `dist/plugin-build1.0.6.json`。
 
 只替换界面显示副本、字体及测量结果，保留参数键、脚本、节点实际名称、路径、用户文字和输出。菜单按钮、快捷键、快捷方式及工程关联属于附加功能。
 
@@ -13,7 +21,7 @@ TouchDesigner 简体中文显示补丁，当前交付 **1.0.2**。本轮仅维�
 
 普通单次语言切换立即处理；连发请求合并，在 SDK 帧中刷新，返回当前语言的请求跳过刷新。配置后台串行保存。未匹配官方组件定义、且包含自定义参数的页签组保留原文，防止普通词条覆盖用户页签。翻译缓存满时只淘汰最久未使用的一项，避免整批清空。
 
-词库采用仓库统一的 UTF-8 `sp-translation-v1` JSON，共 16,453 项。此前新增的 104 项可见 UI 译文覆盖 glTF、POP、布局和新版官方组件，1.0.2 保持词库不变。`v1` 表示词库或接口协议，不是软件交付版本。匹配包含精确优先、规范化、有界模糊匹配和 `%1`～`%99` 占位符；来源隔离及歧义拒绝规则保持。
+词库采用仓库统一的 UTF-8 `sp-translation-v1` JSON，共 16,453 项。此前新增的 104 项可见 UI 译文覆盖 glTF、POP、布局和新版官方组件，1.0.4 保持词库不变。`v1` 表示词库或接口协议，不是软件交付版本。匹配包含精确优先、规范化、有界模糊匹配和 `%1`～`%99` 占位符；来源隔离及歧义拒绝规则保持。
 
 1.0.2 改为按共享三元组计数筛选模糊候选，避免重复存储和排序同一候选；阈值、候选顺序、歧义拒绝和计算预算保持。隐藏或禁用的菜单按钮忽略延迟到达的释放／设置回调。待处理的语言请求先于菜单节点查找轮询，避免节点消失时跳过本帧请求处理。性能样本与验收范围见 VALIDATION.md。
 
@@ -31,6 +39,8 @@ TouchDesigner 简体中文显示补丁，当前交付 **1.0.2**。本轮仅维�
 - `source/native/interface_profile.h`：单套接口契约及结构推导角色，不包含宿主版本分支。
 - `source/native/translation_matching.h`、`translation_templates.h`：模糊与占位符匹配，不依赖 Qt。
 - `source/native/ui_control.cpp`、`menu_control.py`、`launcher.cpp`：GUI 线程接入、菜单栏按钮和独立启动器；菜单脚本编译时嵌入 DLL。
+- `source/native/plugin_api.h`、`plugin_entry.cpp`：核心与薄插件之间的版本化 ABI、官方 DAT 入口和状态节点。
+- `source/package_common.py`：两种包装共用的版本、核心构建来源校验、资源清单和可回滚发布工具；`source/package_plugin.py` 与 `source/inno/package.py` 只处理各自交付格式。
 - `source/native/hotkey_dialog.h`、`hotkey_config.h`：右键快捷键弹窗、单键录入、配置校验及原子保存。
 - `source/inno`：白名单打包和隔离安装脚本。
 - `source/tests`：匹配、来源、字体、排版、输出、生命周期、失败回滚及生产模式回归。
@@ -45,11 +55,15 @@ TouchDesigner 简体中文显示补丁，当前交付 **1.0.2**。本轮仅维�
 需要 Visual Studio 2022 C++ x64 Build Tools。构建、测试工程、报告和模型必须放在工程外：
 
 ```powershell
+python -B .\source\tools\workspace_hygiene.py
 .\source\build.ps1 -OutputDirectory "$env:TEMP\TouchDesignerChinese-build" -Check
 python -B .\source\tests\maintenance_boundary.py
+python -B .\source\tools\workspace_hygiene.py
 ```
 
-编译使用 `/W4 /WX /O2`。`-Check` 编译并运行独立的匹配和签名搜索回归。`-FontPixelProbe` 仅供专门的字形像素检查；正常构建不包含该输出字体探针。
+编译使用 `/W4 /WX /O2`。`-Check` 编译并运行独立的匹配和签名搜索回归。`-FontPixelProbe` 仅供专门的字形像素检查；两种打包入口均拒绝该诊断构建及未明确记录探针状态的旧构建。正常发布前需重新构建并通过校验。
+
+工作区检查不删除文件，也不依赖 Git 忽略规则判断干净状态。它检查构建目录、缓存、诊断日志和过期交付；保留 `source/tests` 的回归源码。诊断报告必须写到工程外，Python 命令入口会在导入本地模块前禁用字节码缓存。当前占位符匹配会检查同一模板的不同有效拆分，出现不同译文时保留原文，仍受原有候选与计算预算限制。
 
 `-Check` 还验证指令边界、分支、重复调用、文字参数来源、移动的虚表槽位／缓存字段，以及歧义拒绝。`-InterfaceProbe` 可额外构建只读的 `ProbeNativeCalls.exe`，用于映射 PE 并检查指定签名之间的调用关系；它不执行宿主入口或安装 Hook。运行时诊断可用 `TDCH_WriteCompatibilityReport` 输出当前实际解析的接口和调用点。
 
@@ -63,7 +77,7 @@ python -B .\source\tests\run_host.py --installation "C:\Program Files\Derivative
 
 宿主测试只创建自己的临时工程和进程，使用独立 Windows 桌面，不控制鼠标键盘。测试目录拒绝指向源码工程，重复工程拒绝覆盖；退出或超时后清理所持有的进程句柄。全目录协调器冻结构建与采集源码，同时校验报告、哈希及记录数量；串行和并行运行均受同一检查记录锁保护。
 
-启动 `TDChineseLauncher.exe`；默认 F12 或左键「中/英」切换，右键「中/英」修改快捷键。设置保存到 `%LOCALAPPDATA%/TouchDesignerChinese/hotkeys.ini`，保存失败时保留旧快捷键并在弹窗提示。「Bilibili 神说要凑数汉化」按钮打开作者主页。可用 `--host` 指定 TouchDesigner 可执行文件。安装包 `TouchDesignerChineseInstaller.exe` 使用与 Nuke 相同的完整中文 Inno Setup 安装流程，包含产品图标、署名、快捷方式、工程关联、安装占用检查、升级前备份和卸载恢复。选择 TouchDesigner 安装根目录（包含 bin 文件夹），默认创建带 TouchDesigner 图标的桌面和开始菜单快捷方式，并提供 `.toe` 工程关联选项；之后从“TouchDesigner 中文版”或工程启动。Windows 已指定其他默认应用时，在工程“打开方式”中选择 TouchDesigner 中文版；安装器不改写 Windows UserChoice。原关联在卸载或取消关联任务时恢复，用户随后更换的默认应用保留。已有同名快捷方式保留。安装包只向该目录的 ChineseLauncher 子目录写入 DLL、启动器、词库、两项共享兼容资源、图标、说明、验证记录和许可证。卸载不改动原程序，并保留自行添加的文件及 settings.ini 中的其他配置。安装器支持有归属记录的 1.0.0 正常升级。升级前校验备份，成功后只清理本安装器记录且哈希未改变的备份；未知文件、用户修改的备份及独立词库保留。0.1.x 自动迁移与 TSV 主词库迁移已移除，未归属的旧文件请先自行备份或移开。当前仍是通用适配验证版，新版完整界面回归待正常激活后完成。
+启动 `TDChineseLauncher.exe`；默认 F12 或左键「中/英」切换，右键「中/英」修改快捷键。设置保存到 `%LOCALAPPDATA%/TouchDesignerChinese/hotkeys.ini`，保存失败时保留旧快捷键并在弹窗提示。「Bilibili 神说要凑数汉化」按钮打开作者主页。可用 `--host` 指定 TouchDesigner 可执行文件。安装包 `TouchDesignerChineseInstaller1.0.6.exe` 使用与 Nuke 相同的完整中文 Inno Setup 安装流程，包含产品图标、署名、快捷方式、工程关联、安装占用检查、升级前备份和卸载恢复。选择 TouchDesigner 安装根目录（包含 bin 文件夹），默认创建带 TouchDesigner 图标的桌面和开始菜单快捷方式，并提供 `.toe` 工程关联选项；之后从“TouchDesigner 中文版”或工程启动。Windows 已指定其他默认应用时，在工程“打开方式”中选择 TouchDesigner 中文版；安装器不改写 Windows UserChoice。原关联在卸载或取消关联任务时恢复，用户随后更换的默认应用保留。已有同名快捷方式保留。安装包只向该目录的 ChineseLauncher 子目录写入 DLL、启动器、词库、两项共享兼容资源、图标、说明、验证记录和许可证。卸载不改动原程序，并保留自行添加的文件及 settings.ini 中的其他配置。安装器支持有归属记录的 1.0.0 正常升级。升级前校验备份，成功后只清理本安装器记录且哈希未改变的备份；未知文件、用户修改的备份及独立词库保留。0.1.x 自动迁移与 TSV 主词库迁移已移除，未归属的旧文件请先自行备份或移开。当前验证范围与已知边界见 VALIDATION.md。
 
 ## 词库格式
 

@@ -3,6 +3,8 @@
 #include "hotkey_dialog.h"
 #include "script_runtime.h"
 #include "language_switch.h"
+#include "plugin_api.h"
+#include "../version.h"
 #include <filesystem>
 #include <atomic>
 #include <string>
@@ -26,7 +28,6 @@ std::atomic<HWND> host{nullptr};
 std::atomic<bool> chinese{true};
 std::atomic<bool> controlsReady{false};
 std::atomic<bool> layoutResult{false};
-bool initialized = false;
 ULONGLONG nextInitializationAttempt{};
 std::atomic<DWORD> uiThread{0};
 std::atomic<DWORD> sdkThread{0};
@@ -36,13 +37,14 @@ std::atomic<ULONGLONG> languageRequestedAt{0};
 tdch::LanguageSwitchSchedule languageSchedule;
 bool controlledLanguage{true};
 tdch::ScriptRuntime bootstrapRuntime;
-#if defined(TDCH_PLUGIN_BUILD)
 tdch::LaunchStatus pluginStatus{};
-std::atomic<bool> pluginMode{false}, pluginQueued{false}, pluginScheduled{false}, pluginClaimed{false};
+std::atomic<bool> bootstrapQueued{false};
+std::atomic<bool> pluginMode{false}, pluginScheduled{false}, pluginClaimed{false};
 std::atomic<int> pluginPassive{0};
 HANDLE pluginInstance{}; // Pinned module/process lifetime; never unload live hooks.
-#endif
-std::array<bool, 256> consumedKeys{};
+constexpr ULONGLONG pluginStartupTimeout = 120000;
+ULONGLONG pluginDeadline{};
+thread_local std::array<bool, 256> consumedKeys{};
 std::atomic<UINT> toggleKey{tdch::hotkey::defaultKey};
 tdch::HotkeyDialogThread hotkeyDialog;
 UINT toggleMessage{}, settingsMessage{}, captionMessage{};
@@ -149,15 +151,22 @@ LRESULT CALLBACK controlMessages(int code, WPARAM wparam, LPARAM lparam) {
             const UINT key = static_cast<UINT>(msg->wParam);
             const bool down = msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN;
             const bool up = msg->message == WM_KEYUP || msg->message == WM_SYSKEYUP;
+            const bool repeat = (msg->lParam & (1LL << 30)) != 0;
             if (up && key < consumedKeys.size() && consumedKeys[key]) {
                 consumedKeys[key] = false;
                 msg->message = WM_NULL;
             } else if (down && key < consumedKeys.size() &&
-                       ((consumedKeys[key] && (msg->lParam & (1LL << 30))) ||
+                       (repeat ? consumedKeys[key] :
                         (controlsReady && !hotkeyDialog.active() && key == toggleKey && !modified))) {
-                if (!(msg->lParam & (1LL << 30))) setLanguage(!chinese);
+                // A repeat belongs to the original press even if the modifier
+                // or active shortcut changed while the key was held down.
+                if (!repeat) setLanguage(!chinese);
                 consumedKeys[key] = true;
                 msg->message = WM_NULL;
+            } else if (down && !repeat && key < consumedKeys.size()) {
+                // The new press is going to the host. Drop a stale capture
+                // if its previous release was delivered to a different app.
+                consumedKeys[key] = false;
             }
         }
     }
@@ -192,27 +201,8 @@ bool installControls() {
     return true;
 }
 struct BootstrapStatus {
-    HANDLE mapping{};
-    tdch::LaunchStatus* value{};
-    BootstrapStatus() {
-        wchar_t token[256]{};
-        const DWORD length = GetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", token, 256);
-        if (!length || length >= 256) {
-#if defined(TDCH_PLUGIN_BUILD)
-            if (pluginMode) value = &pluginStatus;
-#endif
-            return;
-        }
-        mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, token);
-        if (!mapping) return;
-        value = static_cast<tdch::LaunchStatus*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(tdch::LaunchStatus)));
-        if (value && (value->version != tdch::protocolVersion || value->processId != GetCurrentProcessId())) {
-            UnmapViewOfFile(value); value = nullptr;
-        }
-    }
-    ~BootstrapStatus() { if (mapping) { if (value) UnmapViewOfFile(value); CloseHandle(mapping); } }
-    BootstrapStatus(const BootstrapStatus&) = delete;
-    BootstrapStatus& operator=(const BootstrapStatus&) = delete;
+    tdch::StarterStatus starter{FILE_MAP_READ | FILE_MAP_WRITE};
+    tdch::LaunchStatus* value = pluginMode ? &pluginStatus : starter.value;
     void fail(const wchar_t* message, DWORD error) {
         if (!value) return;
         value->error = error; wcsncpy_s(value->message, message, _TRUNCATE);
@@ -222,32 +212,38 @@ struct BootstrapStatus {
 int __cdecl bootstrapOnInterpreter(void*) try {
     BootstrapStatus status;
     if (!status.value || InterlockedCompareExchange(&status.value->state, 0, 0) != 0) return 0;
-#if defined(TDCH_PLUGIN_BUILD)
+    // A project opened from Explorer can start Python before the host publishes
+    // its SDK. Let the pending callback return so startup can finish importing it.
+    if (!bootstrapRuntime.imported("td")) {
+        bootstrapQueued = false;
+        return 0;
+    }
     if (pluginMode) {
-        if (!bootstrapRuntime.imported("td")) { pluginQueued = false; return 0; }
         if (!installControls()) { status.fail(L"Plugin input controls could not be installed", GetLastError()); return 0; }
         status.value->guiThreadId = uiThread;
     }
-#endif
     const auto source = tdch::menuBootstrap(reinterpret_cast<uintptr_t>(module));
-    if (!bootstrapRuntime.execute(source.c_str())) status.fail(L"SDK bootstrap could not be scheduled", ERROR_INVALID_DATA);
-#if defined(TDCH_PLUGIN_BUILD)
+    if (!bootstrapRuntime.execute(source.c_str())) {
+        status.fail(L"SDK bootstrap could not be scheduled", ERROR_INVALID_DATA);
+    } else if (!bootstrapRuntime.imported("_touchdesigner_chinese_menu")) {
+        // The SDK module can be imported before TDResources exists. The script
+        // only publishes its module after it has scheduled the first SDK frame.
+        bootstrapQueued = false;
+        return 0;
+    }
     if (pluginMode) pluginScheduled = true;
-#endif
     return 0; // Never propagate a pending-call exception into the user's script.
 } catch (...) {
     BootstrapStatus status;
     status.fail(L"SDK bootstrap could not be prepared", ERROR_NOT_ENOUGH_MEMORY);
     return 0;
 }
-#if defined(TDCH_PLUGIN_BUILD)
 unsigned __stdcall waitForPluginRuntime(void*) try {
-    const auto deadline = GetTickCount64() + 120000;
-    while (GetTickCount64() < deadline && InterlockedCompareExchange(&pluginStatus.state, 0, 0) == 0) {
+    while (GetTickCount64() < pluginDeadline && InterlockedCompareExchange(&pluginStatus.state, 0, 0) == 0) {
         if (pluginScheduled) return 0;
-        if (!pluginQueued && detectHost() && bootstrapRuntime.resolve()) {
-            pluginQueued = true;
-            if (!bootstrapRuntime.enqueue(bootstrapOnInterpreter)) pluginQueued = false;
+        if (!bootstrapQueued && detectHost() && bootstrapRuntime.resolve()) {
+            bootstrapQueued = true;
+            if (!bootstrapRuntime.enqueue(bootstrapOnInterpreter)) bootstrapQueued = false;
         }
         Sleep(100);
     }
@@ -261,10 +257,8 @@ unsigned __stdcall waitForPluginRuntime(void*) try {
     status.fail(L"Plugin startup failed without attaching display interfaces", ERROR_NOT_ENOUGH_MEMORY);
     return 1;
 }
-#endif
 }
 
-#if defined(TDCH_PLUGIN_BUILD)
 extern "C" __declspec(dllexport) int TDCH_PluginState() {
     if (pluginPassive) return pluginPassive;
     return pluginMode ? static_cast<int>(InterlockedCompareExchange(&pluginStatus.state, 0, 0)) : -2;
@@ -276,14 +270,13 @@ extern "C" __declspec(dllexport) const wchar_t* TDCH_PluginError() {
 extern "C" void TDCH_PluginStart() try {
     if (pluginClaimed.exchange(true)) return;
     if (GetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", nullptr, 0)) {
-        BootstrapStatus starter;
+        tdch::StarterStatus starter;
         if (starter.value) { pluginPassive = 2; return; }
         // project.load starts another process and can inherit its predecessor's
         // token. Only a validated mapping for this PID means a starter is active.
         if (!SetEnvironmentVariableW(L"TDCH_LAUNCH_TOKEN", nullptr)) { pluginPassive = -2; return; }
     }
-    wchar_t disabled[8]{};
-    if (GetEnvironmentVariableW(L"TDCH_PLUGIN_DISABLED", disabled, 8) == 1 && disabled[0] == L'1') { pluginPassive = 3; return; }
+    if (tdch::pluginDisabled()) { pluginPassive = 3; return; }
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
             reinterpret_cast<LPCWSTR>(&TDCH_PluginStart), &module)) { pluginPassive = -2; return; }
     const auto name = L"Local\\TouchDesignerChinese.Plugin." + std::to_wstring(GetCurrentProcessId());
@@ -292,6 +285,7 @@ extern "C" void TDCH_PluginStart() try {
     if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(pluginInstance); pluginInstance = nullptr; pluginPassive = 4; return; }
     pluginStatus.version = tdch::protocolVersion;
     pluginStatus.processId = GetCurrentProcessId();
+    pluginDeadline = GetTickCount64() + pluginStartupTimeout;
     pluginMode = true;
     const uintptr_t thread = _beginthreadex(nullptr, 0, waitForPluginRuntime, nullptr, 0, nullptr);
     if (!thread) { BootstrapStatus status; status.fail(L"Plugin startup worker could not be created", ERROR_NOT_ENOUGH_MEMORY); }
@@ -299,7 +293,6 @@ extern "C" void TDCH_PluginStart() try {
 } catch (...) {
     pluginPassive = -2;
 }
-#endif
 
 extern "C" __declspec(dllexport) DWORD TDCH_UiThread() { return uiThread; }
 extern "C" __declspec(dllexport) DWORD TDCH_SdkThread() { return sdkThread; }
@@ -335,12 +328,16 @@ extern "C" __declspec(dllexport) int TDCH_VerifyControlLayout() {
     return TDCH_RunMenuSource(verify) && layoutResult;
 }
 
-extern "C" __declspec(dllexport) int TDCH_SdkInitialize() {
+extern "C" __declspec(dllexport) int TDCH_SdkInitialize() try {
     const DWORD current = GetCurrentThreadId();
     if (sdkThread && current != sdkThread) return -1;
     if (nativeCount) return nativeCount;
     BootstrapStatus status;
     if (!status.value || InterlockedCompareExchange(&status.value->state, 0, 0) != 0 || !messageHook) return -1;
+    if (pluginMode && GetTickCount64() >= pluginDeadline) {
+        status.fail(L"Plugin could not finish SDK initialization within 120 seconds", ERROR_TIMEOUT);
+        return -1;
+    }
     sdkThread = current;
     // Startup can expose a splash HWND on a short-lived thread. Select the
     // real editor only after entering its SDK frame and retarget input there.
@@ -358,12 +355,13 @@ extern "C" __declspec(dllexport) int TDCH_SdkInitialize() {
     host = window;
     std::vector<wchar_t> filename(32768);
     const DWORD length = GetModuleFileNameW(module, filename.data(), 32768);
-    int count{};
-    if (length && length < 32768) {
-        const auto directory = std::filesystem::path(filename.data()).parent_path();
-        count = TDCH_Initialize((directory / L"translations/dictionary_zh.json").c_str(),
-                               (directory / L"compatibility/native-ui-v1.sig").c_str());
+    if (!length || length >= 32768) {
+        status.fail(L"Shared localization core path could not be read", GetLastError());
+        return -1;
     }
+    const auto directory = std::filesystem::path(filename.data()).parent_path();
+    const int count = TDCH_Initialize((directory / L"translations/dictionary_zh.json").c_str(),
+                                     (directory / L"compatibility/native-ui-v1.sig").c_str());
     if (!count) {
         if (TDCH_InitializationPending()) {
             status.value->error = ERROR_NOT_READY;
@@ -383,6 +381,14 @@ extern "C" __declspec(dllexport) int TDCH_SdkInitialize() {
     status.value->error = ERROR_SUCCESS; status.value->message[0] = L'\0';
     InterlockedExchange(&status.value->state, 1);
     return count;
+} catch (const std::bad_alloc&) {
+    BootstrapStatus status;
+    status.fail(L"SDK initialization ran out of memory", ERROR_NOT_ENOUGH_MEMORY);
+    return -1;
+} catch (...) {
+    BootstrapStatus status;
+    status.fail(L"SDK initialization failed", ERROR_INVALID_DATA);
+    return -1;
 }
 extern "C" __declspec(dllexport) void TDCH_PollControls() {
     thread_local bool applying{};
@@ -400,32 +406,42 @@ extern "C" __declspec(dllexport) void TDCH_PollControls() {
     publishLanguage(value, true);
 }
 
-extern "C" __declspec(dllexport) LRESULT CALLBACK TDCH_LaunchHook(int code, WPARAM wparam, LPARAM lparam) {
-    if (code >= 0 && wparam == PM_REMOVE && !initialized && GetTickCount64() >= nextInitializationAttempt) {
+extern "C" __declspec(dllexport) LRESULT CALLBACK TDCH_LaunchHook(int code, WPARAM wparam, LPARAM lparam) try {
+    const ULONGLONG now = GetTickCount64();
+    if (code >= 0 && wparam == PM_REMOVE && !bootstrapQueued && now >= nextInitializationAttempt) {
         BootstrapStatus status;
         if (status.value && status.value->guiThreadId == GetCurrentThreadId() &&
             InterlockedCompareExchange(&status.value->state, 0, 0) == 0) {
+            // Also throttle a retry requested by the interpreter callback.
+            nextInitializationAttempt = now + 250;
             if (!module && !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                     reinterpret_cast<LPCWSTR>(&TDCH_LaunchHook), &module)) {
-                initialized = true;
                 status.fail(L"Callback module lifetime could not be secured", GetLastError());
             } else if (!installControls()) {
-                initialized = true;
                 status.fail(L"Windows input controls could not be installed", GetLastError());
             } else if (bootstrapRuntime.resolve()) {
-                initialized = true; // Publish before another thread can run the callback.
+                bootstrapQueued = true; // Publish before another thread can run the callback.
                 if (!bootstrapRuntime.enqueue(bootstrapOnInterpreter)) {
-                    initialized = false;
-                    nextInitializationAttempt = GetTickCount64() + 1000;
+                    bootstrapQueued = false;
                     status.value->error = ERROR_NOT_READY;
                     wcscpy_s(status.value->message, L"Interpreter callback queue is busy");
                 }
             } else {
-                nextInitializationAttempt = GetTickCount64() + 1000;
                 status.value->error = ERROR_NOT_READY;
                 wcscpy_s(status.value->message, L"Host script runtime is unavailable or ambiguous");
             }
         }
     }
     return CallNextHookEx(nullptr, code, wparam, lparam);
+} catch (...) {
+    BootstrapStatus status;
+    status.fail(L"Launcher bootstrap could not be prepared", ERROR_NOT_ENOUGH_MEMORY);
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+extern "C" __declspec(dllexport) const tdch::PluginApi* TDCH_GetPluginApi(unsigned abi) {
+    static const tdch::PluginApi api{sizeof(tdch::PluginApi), tdch::pluginApiVersion, TDCH_VERSION,
+        TDCH_PluginStart, TDCH_PluginState, TDCH_PluginError,
+        TDCH_ControlsReady, TDCH_Language, TDCH_SdkThread};
+    return abi == tdch::pluginApiVersion ? &api : nullptr;
 }

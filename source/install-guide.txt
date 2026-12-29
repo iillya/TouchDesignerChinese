@@ -1,0 +1,22 @@
+TouchDesigner 汉化安装说明 {{VERSION}}
+适用：Windows 64 位，TouchDesigner 2025.32460 / 2025.33230。两种方式任选一种。
+
+安装版
+1. 保存工程并关闭 TouchDesigner。
+2. 运行 TouchDesignerChineseInstaller{{VERSION}}.exe，安装目录选择：
+   C:\Program Files\Derivative\TouchDesigner
+   如果原版装在其他位置，请选择其实际目录，目录内应有 bin\TouchDesigner.exe。
+3. 安装完成后，打开“TouchDesigner 中文版”快捷方式。要双击 .toe 工程启动，
+   勾选安装器的工程关联，并在 Windows“打开方式”中将“TouchDesigner 中文版”设为默认。
+
+插件版
+1. 保存工程并关闭 TouchDesigner，解压 TouchDesignerChinesePlugin{{VERSION}}.zip。
+2. 将解压出的整个 TouchDesignerChinese 文件夹复制到：
+   C:\Users\<Windows用户名>\Documents\Derivative\Plugins\
+   没有的文件夹先新建。复制后完整路径应为：
+   C:\Users\<Windows用户名>\Documents\Derivative\Plugins\TouchDesignerChinese\
+   将 <Windows用户名> 换成本机用户名；文档在 OneDrive 时，使用实际“文档”路径。
+3. 启动原版 TouchDesigner，首次出现插件提示时，核对路径指向刚安装的
+   TDChinesePlugin.dll，点击 Allow（允许）。
+
+默认按 F12 或点击顶部“中/英”切换语言。

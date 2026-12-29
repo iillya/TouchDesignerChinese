@@ -111,8 +111,9 @@ def main():
     if not root.is_relative_to(Path(tempfile.gettempdir()).resolve()) or root.exists():
         raise ValueError('Use a fresh directory strictly under TEMP')
     try:
-        with R.OpenKey(R.HKEY_CURRENT_USER, BASE):
-            raise ValueError('Private test registry already exists; refusing to overwrite it')
+        with R.OpenKey(R.HKEY_CURRENT_USER, BASE) as existing:
+            if R.QueryInfoKey(existing)[:2] != (0, 0):
+                raise ValueError('Private test registry already exists; refusing to overwrite it')
     except FileNotFoundError:
         pass
     root.mkdir(parents=True)
@@ -148,11 +149,25 @@ def main():
             assert code == 0
             results.append({'step': 'previous-json-installed', 'exit': code})
             before_settings = (payload / 'settings.ini').read_bytes()
-            before_dictionary = (payload / 'translations/dictionary_zh.json').read_bytes()
+            dictionary = payload / 'translations/dictionary_zh.json'
+            user_dictionary = dictionary.read_bytes() + b'\n\n'
+            dictionary.write_bytes(user_dictionary)
+            prior_guide = payload / ('安装说明' + previous['version'] + '.txt')
             setup(previous['version'] + '-to-' + info['version'] + '-upgrade', tasks='')
             assert (payload / 'settings.ini').read_bytes() == before_settings
-            assert (payload / 'translations/dictionary_zh.json').read_bytes() == before_dictionary
+            packaged_dictionary = next(e['sha256'] for e in info['files'] if e['name'] == 'translations/dictionary_zh.json')
+            assert digest(dictionary) == packaged_dictionary
+            backups = list(dictionary.parent.glob('dictionary_zh.user-backup-*.json'))
+            assert len(backups) == 1 and backups[0].read_bytes() == user_dictionary
+            if previous['version'] == '1.0.4' and previous['version'] != info['version']:
+                assert not prior_guide.exists(), 'Obsolete unmodified 1.0.4 guide remained after upgrade'
+            edited_after_upgrade = dictionary.read_bytes() + b'\n\n\n'
+            dictionary.write_bytes(edited_after_upgrade)
             uninstall(info['version'] + '-upgrade-uninstalled')
+            backups = list(dictionary.parent.glob('dictionary_zh.user-backup-*.json'))
+            assert sorted(p.read_bytes() for p in backups) == sorted([user_dictionary, edited_after_upgrade])
+            for backup in backups:
+                backup.unlink()  # Only backups created by the private test install above.
             old_dictionary = payload / 'translations/ui.tsv'
             setup('fresh-json-with-user-tsv', tasks='')
             old_dictionary.write_text('Independent user file\n', 'utf-8')
@@ -171,7 +186,15 @@ def main():
             collision.write_bytes(b'user shortcut sentinel')
             setup(label + '-install')
             manifest = json.loads((payload / 'manifest.json').read_text('utf-8'))
-            assert len(manifest['files']) == 9
+            expected_files = {
+                'TDChinese.dll', 'TDChineseLauncher.exe', 'touchdesigner.ico',
+                'translations/dictionary_zh.json', 'compatibility/native-ui-v1.sig',
+                'compatibility/palette-ui-v1.templates', 'README.md', 'VALIDATION.md', 'LICENSE',
+                '安装说明' + info['version'] + '.txt',
+            }
+            assert len(manifest['files']) == len(expected_files)
+            assert {entry['name'] for entry in manifest['files']} == expected_files
+            assert manifest['files'] == info['files'] and manifest['version'] == info['version']
             assert all(digest(payload / e['name']) == e['sha256'] for e in manifest['files'])
             assert digest(payload / '.inno/support.dll') == info['supportSHA256']
             assert read('.toe') == PROGID

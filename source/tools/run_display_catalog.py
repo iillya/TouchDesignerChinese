@@ -6,6 +6,8 @@ Failed batches are retried one component at a time, without touching an existing
 TouchDesigner process. All sessions, plans and reports remain outside the repo.
 """
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -15,7 +17,6 @@ import os
 from pathlib import Path
 from contextlib import contextmanager
 import subprocess
-import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]

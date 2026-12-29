@@ -5,6 +5,8 @@ and runtime-only dialogs still require separate collection and display checks.
 Write reports outside the source project so collection artifacts stay temporary.
 """
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 
 import argparse
 from collections import Counter, defaultdict

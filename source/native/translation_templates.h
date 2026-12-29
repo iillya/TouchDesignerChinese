@@ -51,35 +51,40 @@ class Catalog {
         return true;
     }
     static bool match(const Entry& entry, std::wstring_view text, size_t index, size_t offset,
-                      std::map<int, std::wstring>& captures, int& budget, std::wstring& result) {
+                      std::map<int, std::wstring>& captures, int& budget, std::wstring& result, bool& ambiguous) {
         if (--budget < 0) return false;
         const auto& part = entry.source[index];
         if (text.substr(offset, part.literal.size()) != part.literal) return false;
         offset += part.literal.size();
         if (!part.capture) {
             if (offset != text.size()) return false;
+            std::wstring candidate;
             for (const auto& output : entry.target) {
-                result += output.literal;
-                if (output.capture) result += captures.at(output.capture);
+                candidate += output.literal;
+                if (output.capture) candidate += captures.at(output.capture);
             }
+            if (!result.empty() && result != candidate) ambiguous = true;
+            else result = std::move(candidate);
             return true;
         }
         const auto existing = captures.find(part.capture);
         if (existing != captures.end()) {
             if (text.substr(offset, existing->second.size()) != existing->second) return false;
-            return match(entry, text, index + 1, offset + existing->second.size(), captures, budget, result);
+            return match(entry, text, index + 1, offset + existing->second.size(), captures, budget, result, ambiguous);
         }
         const auto& next = entry.source[index + 1].literal;
+        bool matched = false;
         for (size_t length = 1; length <= 256u && offset + length <= text.size(); ++length) {
             if (--budget < 0) return false;
             if (text.substr(offset + length, next.size()) != next) continue;
             const auto value = text.substr(offset, length);
             if (!captureValid(value, entry)) continue;
             captures[part.capture] = value;
-            if (match(entry, text, index + 1, offset + length, captures, budget, result)) return true;
+            if (match(entry, text, index + 1, offset + length, captures, budget, result, ambiguous)) matched = true;
             captures.erase(part.capture);
+            if (ambiguous || budget < 0) break;
         }
-        return false;
+        return matched;
     }
 public:
     void clear() { buckets_.clear(); lengths_.clear(); }
@@ -123,8 +128,9 @@ public:
             for (const auto& entry : bucket->second) {
                 std::map<int, std::wstring> captures;
                 std::wstring candidate;
-                const bool found = match(entry, text, 0, 0, captures, budget, candidate);
-                if (budget < 0) return {};
+                bool ambiguous = false;
+                const bool found = match(entry, text, 0, 0, captures, budget, candidate, ambiguous);
+                if (budget < 0 || ambiguous) return {};
                 if (!found) continue;
                 if (!result.empty() && result != candidate) return {};
                 result = candidate;

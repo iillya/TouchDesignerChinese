@@ -5,6 +5,8 @@ is an interface gap; an unknown caption is a dictionary gap. Metadata without
 paint remains unverified. Reports belong outside the source project.
 """
 from __future__ import annotations
+import sys
+sys.dont_write_bytecode = True
 
 import argparse
 from collections import defaultdict

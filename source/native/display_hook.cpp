@@ -30,7 +30,6 @@
 // No work under the loader lock. Initialize and switch on the host UI thread.
 namespace {
 using TDCHResources::readResource;
-using TDCHResources::readSnapshot;
 using Byte = unsigned char;
 using GetText = void* (__fastcall*)(void*, void*);
 using Assign = void (__fastcall*)(void*, const char*, int64_t, int64_t);
@@ -317,7 +316,6 @@ std::set<void*> userPanelRoots;
 std::map<void*, void*> userPanelOwners;
 std::atomic<uint64_t> tableTextCalls{0}, tableReplacements{0};
 std::atomic<uint64_t> tableDraws{0}, tableInitializations{0};
-std::atomic<uint64_t> userPanelDraws{0};
 std::atomic<uint64_t> directPanelDraws{0};
 std::atomic<uint64_t> panelOwnerDeletes{0}, panelRootDeletes{0};
 struct BoundaryPatch { void** slot; void* original; void* replacement; };
@@ -526,12 +524,7 @@ void __fastcall drawUserPanel(void* view, void* renderer, float x, float y) {
         explicit PaintScope(bool value) : active(value) { if (active) ++panelDrawDepth; }
         ~PaintScope() { if (active) --panelDrawDepth; }
     } paint(excludedRoot);
-    if (excludedRoot) {
-        if (diagnostic) {
-            userPanelDraws.fetch_add(1, std::memory_order_relaxed);
-            if (!topOutputDepth) directPanelDraws.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
+    if (excludedRoot && diagnostic && !topOutputDepth) directPanelDraws.fetch_add(1, std::memory_order_relaxed);
     originalPanelDraw(view, renderer, x, y);
 }
 void* __fastcall deletePanelView(void* view, unsigned flags) {
@@ -1632,7 +1625,11 @@ void __fastcall measureCachedLabel(void* look, float* width, float* height) {
     auto nativeFont = originalLookFont(look);
     const auto englishWidth = measuredTextWidth(nativeFont, value);
     const auto chineseWidth = measuredTextWidth(displayFont(nativeFont, "label-measure"), display);
-    if (chineseWidth > englishWidth) *width += chineseWidth - englishWidth;
+    // UI_Text::measure divides shaped font pixels by 100 before UI_Label
+    // adds its padding. Keep this compensation in those same layout units;
+    // adding raw pixels can inflate the minimum parameter-window width.
+    constexpr float fontPixelsPerLayoutUnit = 100.0f;
+    if (chineseWidth > englishWidth) *width += (chineseWidth - englishWidth) / fontPixelsPerLayoutUnit;
 }
 void __fastcall measureSelector(void* look, float* width, float* height) {
     if (outputDepth) { originalSelectorMeasure(look, width, height); return; }
@@ -2817,8 +2814,9 @@ void __fastcall translatedHelpText(void* view, void* source) {
         if (systemHelp) helpSources[view] = std::string(input);
         else helpSources.erase(view);
     }
-    const auto translated = lookupDisplay(input);
-    const bool replace = systemHelp && !outputDepth && enabled.load() && !translated.empty();
+    const bool allowed = systemHelp && !outputDepth && enabled.load(std::memory_order_relaxed);
+    const auto translated = allowed ? lookupDisplay(input) : std::string{};
+    const bool replace = !translated.empty();
     recordHelpText(topOutputDepth ? "output" : systemHelp ? "system" : "user", input,
                    replace ? std::string_view(translated) : input);
     if (!replace) { originalHelpText(view, source); return; }
@@ -2906,7 +2904,7 @@ bool loadDictionary(const wchar_t* path) {
         if (source.empty() || source.compare(0, 6, "@tdch-") == 0) return false;
         if (builtinLabel || menu) {
             const auto separator = source.find('|');
-            if (palette || factory || node || nodeIcon || separator == std::string::npos ||
+            if (separator == std::string::npos ||
                 separator == 0 || separator > 128 || separator + 1 == source.size() ||
                 source.find('|', separator + 1) != std::string::npos ||
                 source.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789", 0) != separator ||
@@ -3877,7 +3875,6 @@ extern "C" __declspec(dllexport) int TDCH_Enabled() { return initializationState
 extern "C" __declspec(dllexport) uint64_t TDCH_CallCount() { return calls.load(); }
 extern "C" __declspec(dllexport) uint64_t TDCH_ReplacementCount() { return replacements.load(); }
 extern "C" __declspec(dllexport) uint64_t TDCH_ExcludedCount() { return excluded.load(); }
-extern "C" __declspec(dllexport) uint64_t TDCH_UserPanelDrawCount() { return userPanelDraws.load(); }
 extern "C" __declspec(dllexport) uint64_t TDCH_UserPanelDirectDrawCount() { return directPanelDraws.load(); }
 extern "C" __declspec(dllexport) uint64_t TDCH_UserPanelOwnerDeleteCount() { return panelOwnerDeletes.load(); }
 extern "C" __declspec(dllexport) uint64_t TDCH_UserPanelRootDeleteCount() { return panelRootDeletes.load(); }

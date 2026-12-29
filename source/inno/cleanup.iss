@@ -7,6 +7,68 @@ begin
     RaiseException('无法清理补丁文件，请关闭占用程序后重试：' + FileName);
 end;
 
+procedure PreserveModifiedDictionary;
+var
+  Source, Expected, Actual, Base, Backup: String;
+  Suffix: Integer;
+begin
+  Source := InstallRoot + '\translations\dictionary_zh.json';
+  if not FileExists(Source) then Exit;
+  Actual := GetSHA256OfFile(Source);
+  Expected := GetIniString('Install', 'DictionarySHA256', '{#DictionarySHA256}', StateFile);
+  if CompareText(Actual, Expected) = 0 then Exit;
+
+  { Persist edits outside the managed payload and automatic snapshot cleanup.
+    Older installers did not record the baseline; preserve any differing bytes. }
+  Base := InstallRoot + '\translations\dictionary_zh.user-backup-' +
+    GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
+  Backup := Base + '.json';
+  Suffix := 0;
+  while DirExists(Backup) or FileExists(Backup) do begin
+    Suffix := Suffix + 1;
+    Backup := Base + '-' + IntToStr(Suffix) + '.json';
+  end;
+  if not CopyFile(Source, Backup, True) or (GetSHA256OfFile(Backup) <> Actual) then
+    RaiseException('无法备份修改过的汉化词库，已停止操作：' + Source);
+  Log('Preserved modified dictionary: ' + Backup);
+end;
+
+function IsGuideVersion(Version: String): Boolean;
+var
+  I, Dots: Integer;
+begin
+  Result := False;
+  if (Length(Version) < 5) or (Length(Version) > 23) then Exit;
+  Dots := 0;
+  for I := 1 to Length(Version) do begin
+    if Version[I] = '.' then begin
+      if (I = 1) or (I = Length(Version)) then Exit;
+      if Version[I - 1] = '.' then Exit;
+      Dots := Dots + 1;
+    end else if (Version[I] < '0') or (Version[I] > '9') then Exit;
+  end;
+  Result := Dots = 2;
+end;
+
+procedure CleanupPreviousGuide;
+var
+  Version, FileName, Actual, Expected: String;
+begin
+  if GetIniString('Install', 'Owner', '', StateFile) <> '{#ProductId}' then Exit;
+  Version := GetIniString('Install', 'GuideVersion', '1.0.4', StateFile);
+  if (Version = '{#PackageVersion}') or not IsGuideVersion(Version) then Exit;
+  FileName := InstallRoot + '\安装说明' + Version + '.txt';
+  if not FileExists(FileName) then Exit;
+  Actual := GetSHA256OfFile(FileName);
+  Expected := GetIniString('Install', 'GuideSHA256', '', StateFile);
+  { 1.0.4 had two official guide revisions before storing installer ownership hashes. }
+  if (Expected = '') and (Version = '1.0.4') and
+     ((Actual = '2d72e648a61efc31613ff66667807a1885d99a3425e3658611215dd928b4f021') or
+      (Actual = '39174468275929d95130ec4fb0ba0c0f8d821a5dc89e3bc95f3b48239f0d6b37')) then
+    Expected := Actual;
+  if (Expected <> '') and (CompareText(Actual, Expected) = 0) then DeleteOwnedFile(FileName);
+end;
+
 function IsSnapshotName(Name: String): Boolean;
 var
   I: Integer;

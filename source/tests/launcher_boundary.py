@@ -4,6 +4,7 @@ import json
 import os
 import traceback
 from pathlib import Path
+import td
 
 out = Path(os.environ['TDCH_TEST_ROOT'])
 kernel = ctypes.WinDLL('kernel32')
@@ -23,6 +24,11 @@ enum_callback = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize
 user.EnumWindows.argtypes = [enum_callback, ctypes.c_ssize_t]
 attempts = 0
 native = None
+assert Path(project.folder).resolve() == out.resolve()
+expected = Path(json.loads((out / 'process.json').read_text('utf-8'))['project'])
+assert Path(project.name).stem == expected.stem, (project.name, expected.name)
+td.root.time.play = False
+assert not td.root.time.play
 result = {'pid': os.getpid(), 'project': project.name, 'projectFolder': project.folder}
 (out / 'launcher-boundary-start.json').write_text(json.dumps(result, indent=2), 'utf-8')
 
@@ -84,14 +90,14 @@ def _wait_for_attachment():
             command = user.RegisterWindowMessageW('TouchDesignerChinese.DisplayLanguage.v1')
             result['englishCommandPosted'] = bool(user.PostMessageW(native.TDCH_CommandWindow(), command, 0, 0))
             (out / 'command-posted.json').write_text(json.dumps(result, indent=2), 'utf-8')
-            run(check_english, delayFrames=30)
+            run(check_english, delayFrames=30, delayRef=op.TDResources)
             return
     (out / 'attachment-wait.json').write_text(json.dumps(state, indent=2), 'utf-8')
     if attempts >= 60:
         (out / 'launcher-boundary.json').write_text(json.dumps(result, indent=2), 'utf-8')
         kernel.TerminateProcess(ctypes.c_void_p(-1), 6)
         return
-    run(wait_for_attachment, delayFrames=30)
+    run(wait_for_attachment, delayFrames=30, delayRef=op.TDResources)
 
 
 def check_english():
@@ -100,19 +106,20 @@ def check_english():
     # Exercise the SDK's virtual interaction on the actual native panel.
     # This sends no OS input and only touches this owned hidden test desktop.
     root.op('language').interactMouse(0.5, 0.5, leftClick=1)
-    run(finish, delayFrames=30)
+    run(finish, delayFrames=30, delayRef=op.TDResources)
 
 
 def finish():
     result['switchesChinese'] = native.TDCH_Language() == 1
     result['uiControlReady'] = bool(native.TDCH_ControlsReady())
     result['temporaryCopyVerified'] = bool(native.TDCH_VerifyTemporary())
+    result['timelineStayedPaused'] = not td.root.time.play
     result['languageButtonFitsClient'] = bool(native.TDCH_VerifyControlLayout())
     _, result['restoredCaptions'] = control_captions()
     (out / 'launcher-boundary.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), 'utf-8')
     good = result['launchReport']['state'] == 1 and result['launchReport']['pid'] == os.getpid() and all(
         result[k] for k in ('uiThreadMatches', 'sdkThreadMatches', 'startsChinese', 'switchesEnglish', 'switchesChinese',
-                           'uiControlReady', 'temporaryCopyVerified', 'languageButtonFitsClient'))
+                           'uiControlReady', 'temporaryCopyVerified', 'languageButtonFitsClient', 'timelineStayedPaused'))
     kernel.TerminateProcess(ctypes.c_void_p(-1), 0 if good else 3)
 
 

@@ -136,6 +136,11 @@ int main(int argc, char** argv) try {
     TDTemplates::Catalog reorder;
     reorder.add(L"The file '%1' cannot be copied to '%2'.", L"%2 无法接收 %1");
     check(reorder.translate(L"The file 'a' cannot be copied to 'b'.") == L"b 无法接收 a");
+    check(reorder.translate(L"The file 'a' cannot be copied to 'b' cannot be copied to 'c'.").empty());
+    check(sentences.translate(L"The file 'a' cannot be copied to 'b' cannot be copied to 'c'.").empty());
+    TDTemplates::Catalog sameOutput;
+    sameOutput.add(L"The file %1 to %2 is unavailable.", L"%1 to %2 无法使用");
+    check(sameOutput.translate(L"The file a to b to c is unavailable.") == L"a to b to c 无法使用");
     check(reorder.translate(std::wstring(2049, L'a')).empty());
     TDTemplates::Catalog specials;
     specials.add(L"%1 Load errors.", L"%1 加载错误。");

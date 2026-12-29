@@ -110,7 +110,8 @@ def make_project(installation: Path, root: Path, script: Path) -> Path:
 
 
 def launch(installation: Path, root: Path, script: Path, timeout: int, launcher: Path | None = None,
-           required_result: Path | None = None, wait_launcher: bool = True):
+           required_result: Path | None = None, wait_launcher: bool = True, launcher_uses_settings: bool = False,
+           project_name: str | None = None):
     if not 1 <= timeout <= 86400:
         raise ValueError('Owned test timeout must be between 1 and 86400 seconds')
     if required_result is not None:
@@ -118,6 +119,11 @@ def launch(installation: Path, root: Path, script: Path, timeout: int, launcher:
                 required_result.is_symlink()):
             raise ValueError('Completion report must be a new file inside this fixture')
     project = make_project(installation, root, script)
+    if project_name is not None:
+        name = Path(project_name)
+        if name.name != project_name or name.suffix.lower() != '.toe':
+            raise ValueError('The test project name must be a .toe basename')
+        project = project.rename(project.with_name(project_name))
     kernel = C.WinDLL('kernel32', use_last_error=True)
     user = C.WinDLL('user32', use_last_error=True)
     user.CreateDesktopW.argtypes = [W.LPCWSTR, W.LPCWSTR, C.c_void_p, W.DWORD, W.DWORD, C.c_void_p]
@@ -151,7 +157,9 @@ def launch(installation: Path, root: Path, script: Path, timeout: int, launcher:
     executable = installation / 'bin/TouchDesigner.exe'
     arguments = [str(executable), str(project)]
     if launcher:
-        arguments = [str(launcher), '--host', str(executable), '--report', str(root / 'launcher.json')]
+        arguments = [str(launcher), '--report', str(root / 'launcher.json')]
+        if not launcher_uses_settings:
+            arguments += ['--host', str(executable)]
         if wait_launcher:
             arguments.append('--wait')
         arguments += ['--', str(project)]

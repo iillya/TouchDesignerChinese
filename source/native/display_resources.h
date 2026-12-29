@@ -32,8 +32,10 @@ inline bool loadFactorySchemas(const std::filesystem::path& path, std::set<std::
     auto lines = std::string_view(snapshot);
     const auto nextLine = [](std::string_view& rest) {
         const auto end = rest.find('\n');
-        const auto line = rest.substr(0, end);
+        auto line = rest.substr(0, end);
         rest.remove_prefix(end == rest.npos ? rest.size() : end + 1);
+        // Git can check out this text resource with Windows line endings.
+        if (end != rest.npos && !line.empty() && line.back() == '\r') line.remove_suffix(1);
         return line;
     };
     if (nextLine(lines) != "TDCH_FACTORY_UI_V1") return false;

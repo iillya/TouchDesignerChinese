@@ -61,7 +61,8 @@ struct ScriptRuntime {
         const auto item = reinterpret_cast<Item>(GetProcAddress(module, "PyDict_GetItemString"));
         if (!modules || !item) return false;
         const int state = acquire();
-        const bool present = item(modules(), name) != nullptr;
+        void* dictionary = modules();
+        const bool present = dictionary && item(dictionary, name) != nullptr;
         release(state);
         return present;
     }

@@ -35,7 +35,7 @@ int main() try {
     for (const auto& bytes : {std::string("abc"), std::string("ab"), std::string("abcd"), std::string(1024 * 1024, 'x')}) {
         std::istringstream input(bytes);
         std::string output = "unchanged";
-        const bool accepted = readSnapshot(input, 3, output);
+        const bool accepted = TDCHResources::readSnapshot(input, 3, output);
         check(accepted == (bytes == "abc"));
         check(output == (accepted ? "abc" : "unchanged"));
         if (bytes.size() > 3) { input.clear(); check(input.tellg() == 4); }
@@ -63,6 +63,11 @@ int main() try {
     };
     schemaCheck(schemaDocument("1:A0:"), true);
     schemaCheck(schemaDocument("1:A1:x1:B0:"), true);
+    const auto crlfSchema = "TDCH_FACTORY_UI_V1\r\n313a41303a\r\n";
+    schemaCheck(crlfSchema, true);
+    check(factorySchemas == std::set<std::string, std::less<>>{"1:A0:"});
+    schemaCheck(std::string(crlfSchema) + "\r\n", false);
+    schemaCheck("TDCH_FACTORY_UI_V1\r\n313a41303a\r", false);
     schemaCheck(schemaDocument("1:B0:1:A0:"), false);
     schemaCheck(schemaDocument("1:A0:1:A0:"), false);
     schemaCheck(schemaDocument("0:0:"), false);
@@ -287,6 +292,13 @@ int main() try {
     auditWatchLargeAllocations = false;
     check(auditLargeAllocations == 0);
     check(auditProtectedSetterCalls == 1 && text(userSource.data()) == userText);
+    std::array<Byte, 0x850> userHelp{};
+    originalHelpText = +[](void*, void*) { ++auditProtectedSetterCalls; };
+    auditWatchLargeAllocations = true;
+    translatedHelpText(userHelp.data(), userSource.data());
+    auditWatchLargeAllocations = false;
+    check(auditLargeAllocations == 0);
+    check(auditProtectedSetterCalls == 2 && text(userSource.data()) == userText);
     // English, render output and unbound titles/icons require no text copy.
     // Verify that the original native argument and its bytes survive intact.
     originalNodeCaptionString = +[](void*, void*, void* source) { ++auditCaptionDraws; auditCaptionSource = source; };

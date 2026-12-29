@@ -14,6 +14,7 @@ from audit_dictionary import dictionary, dictionary_bytes
 from build_palette_templates import canonical
 from run_display_catalog import digest, freeze_source, inventory_lock, parallel_inventory, read_report, require
 from run_host import make_project
+from workspace_hygiene import external_output, inspect_workspace
 
 checks = 0
 
@@ -36,6 +37,35 @@ def rejects(function, *args):
 
 with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as temporary:
     directory = Path(temporary)
+    rejects(external_output, ROOT / 'audit.json')
+    check(external_output(directory / 'report.json') == directory.resolve() / 'report.json')
+    clean_fixture = directory / 'clean-workspace'
+    (clean_fixture / 'source/tests').mkdir(parents=True)
+    (clean_fixture / 'RELEASE_VERSION').write_text('1.0.2', 'utf-8')
+    (clean_fixture / 'source/tests/regression.py').write_text('# source is retained', 'utf-8')
+    check(inspect_workspace(clean_fixture) == [])
+    (clean_fixture / 'source/tests/__pycache__').mkdir()
+    (clean_fixture / 'source/tests/__pycache__/regression.pyc').write_bytes(b'cache')
+    check(any('__pycache__' in finding for finding in inspect_workspace(clean_fixture)))
+    (clean_fixture / 'build').mkdir()
+    check(any('build:' in finding for finding in inspect_workspace(clean_fixture)))
+    (clean_fixture / 'source/test.log').write_text('generated', 'utf-8')
+    check(any('test.log:' in finding for finding in inspect_workspace(clean_fixture)))
+    (clean_fixture / 'source/fixture.toe.dir').mkdir()
+    check(any('fixture.toe.dir:' in finding for finding in inspect_workspace(clean_fixture)))
+    dist = clean_fixture / 'dist'
+    dist.mkdir()
+    package = dist / 'TouchDesignerChineseInstaller1.0.2.exe'
+    package.write_bytes(b'fixture')
+    check(any('unverified package receipt' in finding for finding in inspect_workspace(clean_fixture)))
+    receipt = dist / 'installer-build1.0.2.json'
+    receipt.write_text(json.dumps({'version': '1.0.2', 'sha256': digest(package),
+                                   'sharedCore': {'abi': 1}}), 'utf-8')
+    check(not any(finding.startswith('dist/') for finding in inspect_workspace(clean_fixture)))
+    package.write_bytes(b'modified fixture')
+    (dist / 'old-package.zip').write_bytes(b'old archive')
+    check(any('unverified package receipt' in finding for finding in inspect_workspace(clean_fixture)))
+    check(any('old-package.zip: unexpected deliverable' in finding for finding in inspect_workspace(clean_fixture)))
     # Native menu panels can exist before their definition DAT has its rows.
     # Simulate only the SDK metadata needed by preflight, never create a panel.
     class MenuDefinition:
@@ -46,8 +76,13 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
     parent = SimpleNamespace(op=lambda _: None, create=lambda *_: (_ for _ in ()).throw(AssertionError('Unexpected panel creation')))
     definition = MenuDefinition({})
     menu = SimpleNamespace(op=lambda _: definition, panelParent=lambda: bar, parent=lambda: parent)
-    sdk = SimpleNamespace(op=lambda path: bar if path.endswith('emptypanel') else menu,
-                          run=lambda callback, **_: deferred.append(callback))
+    def lookup(path):
+        return bar if path.endswith('emptypanel') else menu
+    lookup.TDResources = object()
+    def schedule(callback, *, delayFrames, delayRef):
+        assert delayFrames > 0 and delayRef is lookup.TDResources
+        deferred.append(callback)
+    sdk = SimpleNamespace(op=lookup, run=schedule)
     namespace = {'__name__': 'tdch_menu_preflight_fixture'}
     with patch.dict(sys.modules, {'td': sdk}):
         exec(compile((ROOT / 'source/native/menu_control.py').read_text('utf-8'), 'menu_control.py', 'exec'), namespace)
@@ -67,9 +102,9 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
     native = SimpleNamespace(TDCH_MenuWidth=lambda *_: 20, TDCH_MenuReady=lambda *_: None,
                              TDCH_MenuLayoutResult=lambda *_: None, TDCH_MenuActivate=lambda *_: None,
                              TDCH_SdkInitialize=lambda: 1, TDCH_PollControls=lambda: None)
-    kernel = SimpleNamespace(GetModuleHandleW=lambda *_: 1)
-    with patch('ctypes.WinDLL', return_value=kernel), patch('ctypes.PyDLL', return_value=native):
-        namespace['attach']()
+    with patch('ctypes.PyDLL', return_value=native) as bind:
+        namespace['attach']('TDChinese.dll', 1)
+        bind.assert_called_once_with('TDChinese.dll', handle=1)
     check(len(deferred) == 3 and namespace['_attempts'] == 120 and namespace['_native'] == native)
     # A pending request still gets its SDK poll when the owned menu was removed
     # between frames. Readiness is then cleared without touching another node.
@@ -135,7 +170,11 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
     previous_manifest.write_bytes(b'previous complete manifest')
     package = runpy.run_path(str(ROOT / 'source/inno/package.py'))
     command = ['package', '--build', str(build), '--output', str(destination), '--iscc', str(compiler)]
-    with patch.object(sys, 'argv', command), patch('subprocess.run') as compile_installer:
+    def fixture_binary_hashes(folder):
+        return {name: digest(folder / name) for name in ('TDChineseLauncher.exe', 'installer-support.dll')}
+    with patch.object(sys, 'argv', command), patch('subprocess.run') as compile_installer, \
+            patch.dict(package['main'].__globals__, {'shared_core': lambda _: {'abi': 1},
+                                                     'installer_binary_hashes': fixture_binary_hashes}):
         rejects(package['main'])
         check(not compile_installer.called)
     check(previous_exe.read_bytes() == b'previous complete installer' and
@@ -150,7 +189,9 @@ with tempfile.TemporaryDirectory(prefix='TouchDesignerChinese-maintenance-') as 
         checked_versions.append(path)
         return (0, 0, 0, 0) if path.name == 'TDChineseLauncher.exe' else expected
     with patch.object(sys, 'argv', command), patch('subprocess.run') as compile_installer, \
-            patch.dict(package['main'].__globals__, {'binary_version': staged_version}):
+            patch.dict(package['main'].__globals__, {'binary_version': staged_version,
+                                                     'shared_core': lambda _: {'abi': 1},
+                                                     'installer_binary_hashes': fixture_binary_hashes}):
         rejects(package['main'])
         check(not compile_installer.called)
     check(len(checked_versions) == 2 and all(p.parent != build for p in checked_versions))

@@ -10,8 +10,10 @@
 #endif
 
 [Setup]
-AppId={#ProductId}
+AppId={code:InstallInstanceId}
+UsePreviousLanguage=no
 AppName={#ProductName}
+UninstallDisplayName={#ProductName}{code:ShortcutSuffix}
 AppVersion={#PackageVersion}
 VersionInfoVersion={#PackageVersion}
 VersionInfoProductVersion={#PackageVersion}
@@ -89,8 +91,8 @@ Source: "{#SupportDll}"; DestDir: "{app}\ChineseLauncher\.inno"; DestName: "supp
 Filename: "{app}\ChineseLauncher\settings.ini"; Section: "Host"; Key: "Executable"; String: "{app}\bin\TouchDesigner.exe"; Flags: uninsdeleteentry uninsdeletesectionifempty
 
 [Icons]
-Name: "{#DesktopShortcutDir}\{#DesktopShortcutPrefix}TouchDesigner 中文版"; Filename: "{app}\ChineseLauncher\TDChineseLauncher.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\ChineseLauncher\touchdesigner.ico"; Tasks: desktopicon; Check: ShortcutSlotAvailable('{#DesktopShortcutDir}\{#DesktopShortcutPrefix}TouchDesigner 中文版.lnk')
-Name: "{#StartMenuShortcutDir}\{#StartMenuShortcutPrefix}TouchDesigner 中文版"; Filename: "{app}\ChineseLauncher\TDChineseLauncher.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\ChineseLauncher\touchdesigner.ico"; Tasks: startmenuicon; Check: ShortcutSlotAvailable('{#StartMenuShortcutDir}\{#StartMenuShortcutPrefix}TouchDesigner 中文版.lnk')
+Name: "{#DesktopShortcutDir}\{#DesktopShortcutPrefix}TouchDesigner 中文版{code:ShortcutSuffix}"; Filename: "{app}\ChineseLauncher\TDChineseLauncher.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\ChineseLauncher\touchdesigner.ico"; Tasks: desktopicon; Check: ShortcutSlotAvailable('{#DesktopShortcutDir}\{#DesktopShortcutPrefix}TouchDesigner 中文版{code:ShortcutSuffix}.lnk')
+Name: "{#StartMenuShortcutDir}\{#StartMenuShortcutPrefix}TouchDesigner 中文版{code:ShortcutSuffix}"; Filename: "{app}\ChineseLauncher\TDChineseLauncher.exe"; WorkingDir: "{app}\bin"; IconFilename: "{app}\ChineseLauncher\touchdesigner.ico"; Tasks: startmenuicon; Check: ShortcutSlotAvailable('{#StartMenuShortcutDir}\{#StartMenuShortcutPrefix}TouchDesigner 中文版{code:ShortcutSuffix}.lnk')
 
 [Code]
 var
@@ -121,19 +123,6 @@ begin
   Result := InstallRoot + '\.inno\install-state.ini';
 end;
 
-function PreviousInstallDirectory(var Directory: String): Boolean;
-begin
-  #ifdef TestMode
-  Result := RegQueryStringValue(HKCU,
-    'Software\TouchDesignerChinese\InstallerTests\PreviousInstall',
-    'InstallLocation', Directory);
-  #else
-  Result := RegQueryStringValue(HKLM64,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#ProductId}_is1',
-    'InstallLocation', Directory);
-  #endif
-end;
-
 function ShortcutSlotAvailable(Path: String): Boolean;
 begin
   { The path may be a user-created shortcut, including one with the same
@@ -153,6 +142,9 @@ begin
   else Result := Buffer;
 end;
 
+#include "install_instance.iss"
+#define ManagedPathLibrary "support.dll"
+#include "install_paths.iss"
 #include "install_policy.iss"
 
 function ValidateDirectory(Directory: String): String;
@@ -179,7 +171,7 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  PreviousDir, ExistingOwner: String;
+  ExistingOwner: String;
   I: Integer;
   RegisteredHere: Boolean;
 begin
@@ -188,14 +180,7 @@ begin
   Result := ValidateDirectory(ExpandConstant('{app}'));
   if Result <> '' then Exit;
   RegisteredHere := False;
-  if PreviousInstallDirectory(PreviousDir) then begin
-    RegisteredHere := CompareText(RemoveBackslashUnlessRoot(PreviousDir),
-      RemoveBackslashUnlessRoot(ExpandConstant('{app}'))) = 0;
-    if not RegisteredHere then begin
-      Result := '当前安装器一次只管理一个 TouchDesigner 目录。请先卸载旧目录中的中文补丁，再更换安装位置。';
-      Exit;
-    end;
-  end;
+  SelectInstallInstance;
   ExistingOwner := GetIniString('Install', 'Owner', '', StateFile);
   if (ExistingOwner <> '') and (ExistingOwner <> '{#ProductId}') then begin
     Result := 'ChineseLauncher 的安装记录属于另一安装器，已停止覆盖。';
@@ -226,7 +211,7 @@ begin
         Exit;
       end;
   end;
-  Result := EnsureInstallStopped(ExpandConstant('{app}'));
+  Result := EnsureInstallReady(ExpandConstant('{app}'));
 end;
 
 procedure BackupExistingPayload;
@@ -247,6 +232,7 @@ begin
           Backup := Base + '-' + IntToStr(Suffix);
         end;
       end;
+      RequireInstallDirectory(Backup);
       Target := Backup + '\' + PayloadNames[I];
       if not ForceDirectories(ExtractFileDir(Target)) or not CopyFile(Source, Target, True) or
         (GetSHA256OfFile(Source) <> GetSHA256OfFile(Target)) then
@@ -272,23 +258,34 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssInstall then begin
-    if EnsureInstallStopped(ExpandConstant('{app}')) <> '' then
-      RaiseException('尚未安全关闭目标软件，未开始替换汉化文件。');
+    RequireInstallReady(ExpandConstant('{app}'));
+    PreserveModifiedDictionary;
     BackupExistingPayload;
   end;
   if CurStep = ssPostInstall then begin
-    if not SetIniString('Install', 'Owner', '{#ProductId}', StateFile) then
+    try
+      CleanupPreviousGuide;
+    except
+      AddInstallWarning(GetExceptionMessage);
+    end;
+    if not SetIniString('Install', 'Owner', '{#ProductId}', StateFile) or
+       not SetIniString('Install', 'DictionarySHA256', '{#DictionarySHA256}', StateFile) or
+       not SetIniString('Install', 'GuideVersion', '{#PackageVersion}', StateFile) or
+       not SetIniString('Install', 'GuideSHA256', '{#GuideSHA256}', StateFile) then
       RaiseException('文件已安装，但安装记录无法保存；请保留日志并重新运行安装器。');
     try
-      if AssociationReady then InstallFileAssociation;
+      if SharedAssociationAvailable and AssociationReady then InstallFileAssociation;
     except
       AddInstallWarning(GetExceptionMessage);
     end;
     try
-      CleanupInstallerBackups;
+      if BackupCleanupAllowed(InstallRoot) then CleanupInstallerBackups
+      else AddInstallWarning('旧备份目录结构异常，已保留备份。');
     except
       AddInstallWarning(GetExceptionMessage);
     end;
+    if not SharedAssociationAvailable and WizardIsTaskSelected('fileassoc') then
+      AddInstallWarning('已保留其他安装目录的工程关联，可用此目录的中文快捷方式启动。');
     FinishInstallPolicy;
   end;
 end;
@@ -338,6 +335,7 @@ begin
       UnloadDLL(InstallRoot + '\.inno\support.dll');
     end;
 
+    PreserveModifiedDictionary;
     RestoreFileAssociation;
     CleanupInstallerBackups;
     DeleteOwnedFile(StateFile);

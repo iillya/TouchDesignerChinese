@@ -89,7 +89,7 @@ def install():
     bar = td.op('/ui/dialogs/mainmenu/emptypanel')
     if not menu or not wiki or not bar:
         if _attempts < 120:
-            td.run(install, delayFrames=10)
+            td.run(install, delayFrames=10, delayRef=td.op.TDResources)
         return
     # Check the actual four-item Help group and native panel parent before
     # attaching anything. Never edit its definitions, commands or shortcuts.
@@ -98,7 +98,7 @@ def install():
     font_cell = definition['font_size', 1] if definition else None
     if help_cell is None or font_cell is None:
         if _attempts < 120:
-            td.run(install, delayFrames=10)
+            td.run(install, delayFrames=10, delayRef=td.op.TDResources)
         return
     if help_cell.val != 'Help' or menu.panelParent() != bar or wiki.panelParent() != bar:
         return
@@ -221,22 +221,18 @@ def install():
 def start():
     result = _native.TDCH_SdkInitialize()
     if result == 0:
-        td.run(start, delayFrames=10)
+        td.run(start, delayFrames=10, delayRef=td.op.TDResources)
     elif result > 0:
         install()
 
 
-def attach(library_name='TDChinese.dll', native_handle=None):
+def attach(library_name, native_handle):
     global _native
-    kernel = C.WinDLL('kernel32')
-    kernel.GetModuleHandleW.argtypes = [C.c_wchar_p]
-    kernel.GetModuleHandleW.restype = C.c_void_p
-    handle = native_handle or kernel.GetModuleHandleW(library_name)
-    if not handle:
-        return
+    if not native_handle:
+        raise ValueError('Missing localization core module handle')
     # These entry points can call back into the host SDK/Python runtime.
     # Retain the SDK callback's GIL instead of releasing and reacquiring it.
-    native = C.PyDLL(library_name, handle=handle)
+    native = C.PyDLL(library_name, handle=native_handle)
     native.TDCH_MenuWidth.argtypes = [C.c_int, C.c_double]
     native.TDCH_MenuWidth.restype = C.c_int
     native.TDCH_MenuReady.argtypes = [C.c_int]
@@ -252,4 +248,4 @@ def attach(library_name='TDChinese.dll', native_handle=None):
     # The native bootstrap may enter from a Windows startup message while the
     # main window is still being constructed. Create SDK panels on a later
     # TouchDesigner frame, after returning to its own update context.
-    td.run(start, delayFrames=1)
+    td.run(start, delayFrames=1, delayRef=td.op.TDResources)

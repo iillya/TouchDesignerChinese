@@ -14,12 +14,12 @@ out = Path(os.environ['TDCH_TEST_ROOT'])
 repo = Path(os.environ['TDCH_TEST_SCRIPT']).resolve().parents[2]
 sys.path.insert(0, str(repo / 'source/tools'))
 from audit_dictionary import dictionary
-resources = out.parent
+resources = Path(os.environ.get('TDCH_TEST_RESOURCE_ROOT', str(out.parent)))
 assert all((resources / name).is_file() for name in (
     'translations/dictionary_zh.json', 'compatibility/native-ui-v1.sig',
     'compatibility/palette-ui-v1.templates')), 'Use frozen native build resources'
 translations = dictionary(resources / 'translations/dictionary_zh.json')
-native = C.CDLL(str(out.parent / 'TDChinese.dll'))
+native = C.CDLL(str(resources / 'TDChinese.dll'))
 native.TDCH_Initialize.argtypes = [C.c_wchar_p, C.c_wchar_p]
 native.TDCH_Error.restype = C.c_wchar_p
 native.TDCH_WriteHelpText.argtypes = [C.c_wchar_p]
